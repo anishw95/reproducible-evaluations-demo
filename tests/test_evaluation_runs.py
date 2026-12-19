@@ -1,442 +1,341 @@
-"""Tests for examples/evaluation_runs.py.
+"""Tests for examples/evaluation_runs.py: the five cases and the printed report.
 
-Run from the repository root:
-
-    python3 -m unittest discover -s tests
+python3 -m unittest discover -s tests
 """
 
 import ast
-import copy
-import importlib.util
 import json
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "examples" / "evaluation_runs.py"
+EXAMPLES = ROOT / "examples"
+SCRIPT = EXAMPLES / "evaluation_runs.py"
 OUT = ROOT / "results" / "evaluation"
 README = ROOT / "README.md"
-BUNDLES = ("baseline", "ranking-change", "confounded", "rescore", "partial")
+sys.path.insert(0, str(EXAMPLES))
 
-_spec = importlib.util.spec_from_file_location("evaluation_runs", SCRIPT)
-demo = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(demo)
+import evaluation_runs as demo  # noqa: E402
+from repro_eval import RecordError, compare, load, summarize  # noqa: E402
+
+NAMES = ("baseline", "ranking-change", "confounded", "rescore", "partial")
+
+# name: metric, cutoff, completed, attempted, hits, completed mean, attempted rate
+EXPECTED_RUNS = {
+    "baseline": ("Hit@1", 1, 20, 20, 10, "0.500000", "0.500000"),
+    "ranking-change": ("Hit@1", 1, 20, 20, 15, "0.750000", "0.750000"),
+    "confounded": ("Hit@1", 1, 20, 20, 15, "0.750000", "0.750000"),
+    "rescore": ("Hit@3", 3, 20, 20, 20, "1.000000", "1.000000"),
+    "partial": ("Hit@1", 1, 19, 20, 10, "0.526316", "0.500000"),
+}
+
+# name: comparable, declared, changed, undeclared, outputs must match, identical
+EXPECTED_COMPARISONS = {
+    "ranking-change": (True, ["ranking"], ["ranking"], [], False, False),
+    "confounded": (
+        False,
+        ["ranking"],
+        ["corpus", "index", "ranking"],
+        ["corpus", "index"],
+        False,
+        False,
+    ),
+    "rescore": (True, ["evaluator"], ["evaluator"], [], True, True),
+    "partial": (False, [], [], [], True, False),
+}
+
+EXPECTED_TABLE = """\
+run             metric       completed  completed-query mean  attempted-query hit rate
+baseline        Hit@1 (k=1)  20 / 20    0.500000 (10/20)      0.500000 (10/20)
+ranking-change  Hit@1 (k=1)  20 / 20    0.750000 (15/20)      0.750000 (15/20)
+confounded      Hit@1 (k=1)  20 / 20    0.750000 (15/20)      0.750000 (15/20)
+rescore         Hit@3 (k=3)  20 / 20    1.000000 (20/20)      1.000000 (20/20)
+partial         Hit@1 (k=1)  19 / 20    0.526316 (10/19)      0.500000 (10/20)
+"""
+
+EXPECTED_CASE_LINES = {
+    "[1/5] baseline: reference run": [
+        "verdict:            reference; every other run is compared with it",
+    ],
+    "[2/5] ranking-change: ranking v2": [
+        "verdict:            comparable",
+        "declared change:    ranking",
+        "changed artifacts:  ranking",
+        "undeclared changes: none",
+        "outputs:            changed (allowed: a declared system artifact changed)",
+        "coverage:           20 / 20 completed; timeouts: none",
+        "per-query delta:    mean +0.250000 over 20 pairs; up 5, same 15, down 0",
+        "moved up:           q10, q11, q12, q13, q14",
+        "moved down:         none",
+    ],
+    "[3/5] confounded: ranking v2 and corpus revision 2": [
+        "verdict:            rejected",
+        "declared change:    ranking",
+        "changed artifacts:  corpus, index, ranking",
+        "undeclared changes: corpus, index",
+        "outputs:            changed (allowed: a declared system artifact changed)",
+        "coverage:           20 / 20 completed; timeouts: none",
+        "per-query delta:    withheld (comparison rejected)",
+    ],
+    "[4/5] rescore: baseline outputs scored with Hit@3": [
+        "verdict:            comparable",
+        "declared change:    evaluator",
+        "changed artifacts:  evaluator",
+        "undeclared changes: none",
+        "outputs:            identical to baseline",
+        "coverage:           20 / 20 completed; timeouts: none",
+        "per-query delta:    withheld (outputs are identical, so the system did"
+        " not change)",
+    ],
+    "[5/5] partial: baseline rerun with a timeout on q19": [
+        "verdict:            rejected",
+        "declared change:    none",
+        "changed artifacts:  none",
+        "undeclared changes: none",
+        "outputs:            changed (not allowed: no declared system artifact changed)",
+        "coverage:           19 / 20 completed; timeouts: q19",
+        "per-query delta:    withheld (comparison rejected)",
+    ],
+}
 
 
-def run_script(*flags):
+def run_script(*flags, cwd=ROOT):
     return subprocess.run(
         [sys.executable, *flags, str(SCRIPT)],
         capture_output=True,
         text=True,
-        cwd=ROOT,
+        cwd=cwd,
         check=False,
     )
 
 
 def read_outputs():
-    return {p.name: p.read_bytes() for p in sorted(OUT.iterdir())}
+    return {path.name: path.read_bytes() for path in sorted(OUT.iterdir())}
 
 
-def rehash(run):
-    """Recompute both hashes, as a writer with full access to the bundle could."""
-    run["manifest"] = {k: demo.digest(v) for k, v in run["artifacts"].items()}
-    run["output_hash"] = demo.digest(run["rows"])
-    return run
+def imports(path):
+    found = set()
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Import):
+            found.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            found.add(node.module.split(".")[0])
+    return found
 
 
 class FixtureTest(unittest.TestCase):
-    def test_fixture_has_20_queries_and_30_catalog_entries(self):
-        artifacts = demo.make_run("baseline")["artifacts"]
-        self.assertEqual(len(artifacts["queries"]), 20)
-        self.assertEqual(len(artifacts["labels"]), 20)
-        self.assertEqual(len(artifacts["corpus"]), 30)
-        self.assertEqual(len(artifacts["index"]), 30)
+    @classmethod
+    def setUpClass(cls):
+        cls.run_ = demo.fixture_run("baseline")
 
-    def test_fixture_is_deterministic(self):
-        self.assertEqual(demo.make_run("baseline"), demo.make_run("baseline"))
+    def test_fixture_has_20_queries_and_30_catalog_entries(self):
+        self.assertEqual(len(self.run_.system["queries"]), 20)
+        self.assertEqual(len(self.run_.scoring["labels"]), 20)
+        self.assertEqual(len(self.run_.system["corpus"]), 30)
+        self.assertEqual(self.run_.system["index"]["entries"], 30)
+        self.assertEqual(len(self.run_.outputs), 20)
 
     def test_every_query_has_one_relevant_catalog_entry(self):
-        artifacts = demo.make_run("baseline")["artifacts"]
-        catalog = {entry["id"] for entry in artifacts["corpus"]}
-        for query in artifacts["queries"]:
-            labels = artifacts["labels"][query["id"]]
-            self.assertEqual(len(labels), 1)
-            self.assertIn(labels[0], catalog)
+        catalog = {entry["id"] for entry in self.run_.system["corpus"]}
+        for query_id in self.run_.system["queries"]:
+            relevant = self.run_.scoring["labels"][query_id]
+            self.assertEqual(len(relevant), 1)
+            self.assertIn(relevant[0], catalog)
 
-    def test_artifacts_cover_what_the_article_lists(self):
-        run = demo.make_run("baseline")
+    def test_every_output_has_three_catalog_entries_with_the_relevant_one_in_top_two(
+        self,
+    ):
+        catalog = {entry["id"] for entry in self.run_.system["corpus"]}
+        self.assertEqual(self.run_.system["retrieval"], {"depth": 3})
+        for output in self.run_.outputs:
+            relevant = self.run_.scoring["labels"][output.query_id][0]
+            self.assertEqual(len(set(output.results)), 3)
+            self.assertLessEqual(set(output.results), catalog)
+            self.assertIn(relevant, output.results[:2])
+
+    def test_fixture_is_deterministic(self):
+        self.assertEqual(demo.fixture_run("baseline"), self.run_)
+        self.assertEqual(demo.fixture_run("baseline").manifest, self.run_.manifest)
+
+    def test_index_records_the_corpus_it_was_built_from(self):
+        revised = demo.fixture_run("revised", corpus_revision=2)
         self.assertEqual(
-            set(run["artifacts"]),
+            self.run_.manifest.changed(revised.manifest), {"corpus", "index"}
+        )
+
+    def test_run_records_the_artifacts_the_article_lists(self):
+        self.assertEqual(
+            set(self.run_.system),
             {
                 "queries",
-                "labels",
                 "corpus",
                 "index",
                 "ranking",
-                "evaluator",
-                "rubric",
-                "preprocessing",
                 "retrieval",
+                "execution",
                 "code",
                 "environment",
-                "randomness",
-                "execution",
             },
         )
-        self.assertEqual(set(run["manifest"]), set(run["artifacts"]))
-        self.assertEqual(run["artifacts"]["code"], SCRIPT.read_text())
-        self.assertEqual(set(run["artifacts"]["environment"]), {"python"})
+        self.assertEqual(set(self.run_.scoring), {"labels", "evaluator"})
+        self.assertEqual(
+            set(self.run_.system["code"]), {"repro_eval.py", "evaluation_runs.py"}
+        )
+        self.assertEqual(set(self.run_.system["environment"]), {"python"})
 
-    def test_script_uses_only_the_standard_library(self):
-        tree = ast.parse(SCRIPT.read_text())
-        imported = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imported.update(alias.name.split(".")[0] for alias in node.names)
-            elif isinstance(node, ast.ImportFrom):
-                imported.add(node.module.split(".")[0])
-        self.assertEqual(imported, {"hashlib", "json", "platform", "pathlib"})
-        self.assertLessEqual(imported, set(sys.stdlib_module_names))
+    def test_demo_uses_only_the_standard_library_and_the_core_module(self):
+        self.assertLessEqual(
+            imports(SCRIPT), set(sys.stdlib_module_names) | {"repro_eval"}
+        )
 
-    def test_script_parses_as_python_3_10(self):
+    def test_core_module_does_not_import_the_demo(self):
+        self.assertNotIn("evaluation_runs", imports(EXAMPLES / "repro_eval.py"))
+
+    def test_demo_parses_as_python_3_10(self):
         ast.parse(SCRIPT.read_text(), feature_version=(3, 10))
 
 
 class FiveCasesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.base = demo.make_run("baseline")
-        cls.changed = demo.make_run("ranking-change", ranking="v2")
-        cls.confounded = demo.make_run("confounded", ranking="v2", corpus_revision=2)
-        cls.rescore = demo.make_run("rescore", evaluator="hit_at_3")
-        cls.partial = demo.make_run("partial", timeout=True)
+        baseline, candidates = demo.build_cases()
+        cls.runs = {baseline.name: baseline}
+        cls.declared = {}
+        for run, _, declared in candidates:
+            cls.runs[run.name] = run
+            cls.declared[run.name] = declared
+        cls.summaries = {name: summarize(run) for name, run in cls.runs.items()}
 
-    def assert_summary(self, run, evaluator, cutoff, completed, hits):
-        s = demo.summarize(run)
-        self.assertEqual(s["evaluator"], evaluator)
-        self.assertEqual(s["cutoff"], cutoff)
-        self.assertEqual(s["total"], 20)
-        self.assertEqual(s["successful"], completed)
-        self.assertEqual(s["timeouts"], 20 - completed)
-        self.assertEqual(sum(r["score"] or 0 for r in s["rows"]), hits)
-        self.assertEqual(s["successful_only_mean"], hits / completed)
-        self.assertEqual(s["success_and_hit_fraction"], hits / 20)
-        return s
+    def verdict(self, name):
+        return compare(self.runs["baseline"], self.runs[name], self.declared[name])
 
-    def test_case_1_baseline_hit_at_1(self):
-        s = self.assert_summary(self.base, "hit_at_1", 1, completed=20, hits=10)
-        self.assertEqual(f"{s['successful_only_mean']:.6f}", "0.500000")
-        self.assertEqual(f"{s['success_and_hit_fraction']:.6f}", "0.500000")
+    def test_the_five_cases_in_report_order(self):
+        self.assertEqual(tuple(self.runs), NAMES)
 
-    def test_case_2_ranking_change_hit_at_1(self):
-        s = self.assert_summary(self.changed, "hit_at_1", 1, completed=20, hits=15)
-        self.assertEqual(f"{s['successful_only_mean']:.6f}", "0.750000")
-        self.assertEqual(f"{s['success_and_hit_fraction']:.6f}", "0.750000")
-        self.assertEqual(
-            demo.compare(self.base, self.changed, {"ranking"}),
-            dict(
-                comparable=True,
-                allowed=["ranking"],
-                changed=["ranking"],
-                unexpected=[],
-                outputs_identical=False,
-            ),
-        )
-
-    def test_case_2_paired_deltas_are_plus_one_on_q10_to_q14(self):
-        before = {r["query_id"]: r["score"] for r in demo.summarize(self.base)["rows"]}
-        after = {
-            r["query_id"]: r["score"] for r in demo.summarize(self.changed)["rows"]
-        }
-        deltas = {q: after[q] - before[q] for q in before}
-        improved = sorted(q for q, d in deltas.items() if d == 1)
-        self.assertEqual(improved, ["q10", "q11", "q12", "q13", "q14"])
-        self.assertEqual(sum(1 for d in deltas.values() if d == 0), 15)
-        self.assertEqual(sum(1 for d in deltas.values() if d < 0), 0)
-        self.assertEqual(sum(deltas.values()) / len(deltas), 0.25)
-
-    def test_case_3_confounded_is_rejected_for_corpus_and_index(self):
-        s = self.assert_summary(self.confounded, "hit_at_1", 1, completed=20, hits=15)
-        self.assertEqual(f"{s['successful_only_mean']:.6f}", "0.750000")
-        self.assertEqual(
-            demo.compare(self.base, self.confounded, {"ranking"}),
-            dict(
-                comparable=False,
-                allowed=["ranking"],
-                changed=["corpus", "index", "ranking"],
-                unexpected=["corpus", "index"],
-                outputs_identical=False,
-            ),
-        )
-
-    def test_case_3_corpus_revision_does_not_change_outputs(self):
-        self.assertEqual(self.confounded["rows"], self.changed["rows"])
-        self.assertEqual(self.confounded["output_hash"], self.changed["output_hash"])
-
-    def test_case_4_rescore_hit_at_3_is_evaluator_only(self):
-        s = self.assert_summary(self.rescore, "hit_at_3", 3, completed=20, hits=20)
-        self.assertEqual(f"{s['successful_only_mean']:.6f}", "1.000000")
-        self.assertEqual(f"{s['success_and_hit_fraction']:.6f}", "1.000000")
-        self.assertEqual(self.rescore["rows"], self.base["rows"])
-        self.assertEqual(self.rescore["output_hash"], self.base["output_hash"])
-        self.assertEqual(
-            demo.compare(self.base, self.rescore, {"evaluator"}),
-            dict(
-                comparable=True,
-                allowed=["evaluator"],
-                changed=["evaluator"],
-                unexpected=[],
-                outputs_identical=True,
-            ),
-        )
-
-    def test_case_5_partial_timeout_on_q19(self):
-        s = self.assert_summary(self.partial, "hit_at_1", 1, completed=19, hits=10)
-        self.assertEqual(f"{s['successful_only_mean']:.6f}", "0.526316")
-        self.assertEqual(f"{s['success_and_hit_fraction']:.6f}", "0.500000")
-        timeouts = [r for r in s["rows"] if r["status"] == "timeout"]
-        self.assertEqual(timeouts, [dict(query_id="q19", status="timeout", score=None)])
-        self.assertEqual(
-            demo.compare(self.base, self.partial, {"ranking"}),
-            dict(
-                comparable=False,
-                allowed=["ranking"],
-                changed=["execution"],
-                unexpected=["execution"],
-                outputs_identical=False,
-            ),
-        )
-
-
-class TamperDetectionTest(unittest.TestCase):
-    def setUp(self):
-        self.run_ = demo.make_run("baseline")
-        demo.verify(self.run_)
-
-    def test_every_artifact_is_covered_by_the_manifest(self):
-        for key in demo.make_run("baseline")["artifacts"]:
-            with self.subTest(artifact=key):
-                run = demo.make_run("baseline")
-                run["artifacts"][key] = {"tampered": key}
-                with self.assertRaises(ValueError):
-                    demo.verify(run)
-
-    def test_changed_label_is_reported_by_name(self):
-        self.run_["artifacts"]["labels"]["q00"] = ["b99"]
-        with self.assertRaisesRegex(ValueError, "artifact hash mismatch: labels"):
-            demo.verify(self.run_)
-
-    def test_changed_corpus_entry_is_detected(self):
-        self.run_["artifacts"]["corpus"][0]["revision"] = 2
-        with self.assertRaisesRegex(ValueError, "artifact hash mismatch: corpus"):
-            demo.verify(self.run_)
-
-    def test_swapped_valid_ranking_is_detected(self):
-        self.run_["artifacts"]["ranking"] = "v2"
-        with self.assertRaisesRegex(ValueError, "artifact hash mismatch: ranking"):
-            demo.verify(self.run_)
-
-    def test_changed_manifest_digest_is_detected(self):
-        self.run_["manifest"]["labels"] = demo.digest("something else")
-        with self.assertRaisesRegex(ValueError, "artifact hash mismatch: labels"):
-            demo.verify(self.run_)
-
-    def test_missing_manifest_key_is_detected(self):
-        del self.run_["manifest"]["rubric"]
-        with self.assertRaisesRegex(ValueError, "manifest keys differ"):
-            demo.verify(self.run_)
-
-    def test_changed_output_is_detected(self):
-        self.run_["rows"][0]["output"] = []
-        with self.assertRaisesRegex(ValueError, "output hash mismatch"):
-            demo.verify(self.run_)
-
-    def test_changed_status_is_detected(self):
-        self.run_["rows"][19]["status"] = "timeout"
-        with self.assertRaisesRegex(ValueError, "output hash mismatch"):
-            demo.verify(self.run_)
-
-    def test_changed_output_hash_is_detected(self):
-        self.run_["output_hash"] = demo.digest([])
-        with self.assertRaisesRegex(ValueError, "output hash mismatch"):
-            demo.verify(self.run_)
-
-    def test_dropped_row_is_detected_even_when_rehashed(self):
-        self.run_["rows"].pop()
-        with self.assertRaisesRegex(ValueError, "exactly once"):
-            demo.verify(rehash(self.run_))
-
-    def test_duplicate_row_is_detected_even_when_rehashed(self):
-        self.run_["rows"][1] = copy.deepcopy(self.run_["rows"][0])
-        with self.assertRaisesRegex(ValueError, "exactly once"):
-            demo.verify(rehash(self.run_))
-
-    def test_unknown_status_is_detected_even_when_rehashed(self):
-        self.run_["rows"][0]["status"] = "skipped"
-        with self.assertRaisesRegex(ValueError, "unknown status"):
-            demo.verify(rehash(self.run_))
-
-    def test_compare_and_summarize_refuse_a_tampered_run(self):
-        base = demo.make_run("baseline")
-        self.run_["artifacts"]["labels"]["q00"] = ["b99"]
-        with self.assertRaises(ValueError):
-            demo.compare(base, self.run_, {"ranking"})
-        with self.assertRaises(ValueError):
-            demo.compare(self.run_, base, {"ranking"})
-        with self.assertRaises(ValueError):
-            demo.summarize(self.run_)
-
-    def test_rehashed_label_edit_surfaces_as_an_undeclared_change(self):
-        # A hash proves the content matches the manifest, not who wrote it.
-        # The manifest comparison still names the artifact that differs.
-        base = demo.make_run("baseline")
-        self.run_["artifacts"]["labels"]["q00"] = ["b99"]
-        demo.verify(rehash(self.run_))
-        result = demo.compare(base, self.run_, {"ranking"})
-        self.assertFalse(result["comparable"])
-        self.assertEqual(result["unexpected"], ["labels"])
-
-
-class UnknownConfigurationTest(unittest.TestCase):
-    def test_make_run_rejects_unknown_ranking(self):
-        with self.assertRaisesRegex(ValueError, "unknown ranking"):
-            demo.make_run("invalid", ranking="typo")
-
-    def test_make_run_rejects_unknown_evaluator(self):
-        with self.assertRaisesRegex(ValueError, "unknown evaluator"):
-            demo.make_run("invalid", evaluator="typo")
-
-    def test_verify_rejects_unknown_ranking_even_when_rehashed(self):
-        run = demo.make_run("baseline")
-        run["artifacts"]["ranking"] = "v3"
-        with self.assertRaisesRegex(ValueError, "unknown ranking"):
-            demo.verify(rehash(run))
-
-    def test_verify_rejects_unknown_evaluator_even_when_rehashed(self):
-        run = demo.make_run("baseline")
-        run["artifacts"]["evaluator"] = "hit_at_5"
-        with self.assertRaisesRegex(ValueError, "unknown evaluator"):
-            demo.verify(rehash(run))
-
-    def test_compare_and_summarize_reject_unknown_identifiers(self):
-        base = demo.make_run("baseline")
-        run = demo.make_run("baseline")
-        run["artifacts"]["evaluator"] = "hit_at_5"
-        rehash(run)
-        with self.assertRaisesRegex(ValueError, "unknown evaluator"):
-            demo.compare(base, run, {"evaluator"})
-        with self.assertRaisesRegex(ValueError, "unknown evaluator"):
-            demo.summarize(run)
-
-
-class EvaluatorOnlyComparisonTest(unittest.TestCase):
-    def setUp(self):
-        self.base = demo.make_run("baseline")
-
-    def test_identical_outputs_are_comparable(self):
-        rescore = demo.make_run("rescore", evaluator="hit_at_3")
-        result = demo.compare(self.base, rescore, {"evaluator"})
-        self.assertTrue(result["comparable"])
-        self.assertTrue(result["outputs_identical"])
-
-    def test_changed_outputs_are_rejected_even_when_rehashed(self):
-        rescore = demo.make_run("rescore-changed", evaluator="hit_at_3")
-        rescore["rows"][0]["output"] = []
-        rescore["output_hash"] = demo.digest(rescore["rows"])
-        demo.verify(rescore)
-        result = demo.compare(self.base, rescore, {"evaluator"})
-        self.assertFalse(result["comparable"])
-        self.assertEqual(result["changed"], ["evaluator"])
-        self.assertEqual(result["unexpected"], ["outputs"])
-        self.assertFalse(result["outputs_identical"])
-
-    def test_evaluator_and_ranking_change_together_is_rejected(self):
-        both = demo.make_run("both", ranking="v2", evaluator="hit_at_3")
-        result = demo.compare(self.base, both, {"evaluator"})
-        self.assertFalse(result["comparable"])
-        self.assertEqual(result["unexpected"], ["outputs", "ranking"])
-
-    def test_ranking_comparison_does_not_require_identical_outputs(self):
-        changed = demo.make_run("ranking-change", ranking="v2")
-        result = demo.compare(self.base, changed, {"ranking"})
-        self.assertTrue(result["comparable"])
-        self.assertFalse(result["outputs_identical"])
-
-    def test_undeclared_evaluator_change_is_rejected(self):
-        rescore = demo.make_run("rescore", evaluator="hit_at_3")
-        result = demo.compare(self.base, rescore, {"ranking"})
-        self.assertFalse(result["comparable"])
-        self.assertEqual(result["unexpected"], ["evaluator"])
-
-
-class DenominatorSeparationTest(unittest.TestCase):
-    def setUp(self):
-        self.base = demo.summarize(demo.make_run("baseline"))
-        self.partial = demo.summarize(demo.make_run("partial", timeout=True))
-
-    def test_timeout_removes_one_query_from_the_completed_denominator_only(self):
-        self.assertEqual((self.base["successful"], self.base["total"]), (20, 20))
-        self.assertEqual((self.partial["successful"], self.partial["total"]), (19, 20))
-        self.assertEqual(self.partial["timeouts"], 1)
-
-    def test_timed_out_query_scored_zero_in_the_baseline(self):
-        by_id = {r["query_id"]: r for r in self.base["rows"]}
-        self.assertEqual(by_id["q19"], dict(query_id="q19", status="ok", score=0))
-
-    def test_hits_are_unchanged_by_the_timeout(self):
-        for summary in (self.base, self.partial):
-            self.assertEqual(sum(r["score"] or 0 for r in summary["rows"]), 10)
-
-    def test_completed_query_mean_rises_without_any_new_hit(self):
-        self.assertEqual(self.base["successful_only_mean"], 10 / 20)
-        self.assertEqual(self.partial["successful_only_mean"], 10 / 19)
-        self.assertGreater(
-            self.partial["successful_only_mean"], self.base["successful_only_mean"]
-        )
-
-    def test_attempted_query_hit_rate_stays_at_10_of_20(self):
-        self.assertEqual(self.base["success_and_hit_fraction"], 10 / 20)
-        self.assertEqual(self.partial["success_and_hit_fraction"], 10 / 20)
-
-    def test_the_two_rates_differ_only_when_a_query_did_not_complete(self):
-        runs = dict(
-            baseline=demo.make_run("baseline"),
-            changed=demo.make_run("ranking-change", ranking="v2"),
-            confounded=demo.make_run("confounded", ranking="v2", corpus_revision=2),
-            rescore=demo.make_run("rescore", evaluator="hit_at_3"),
-        )
-        for name, run in runs.items():
+    def test_each_case_has_the_documented_numbers(self):
+        for name, expected in EXPECTED_RUNS.items():
             with self.subTest(run=name):
-                s = demo.summarize(run)
-                self.assertEqual(
-                    s["successful_only_mean"], s["success_and_hit_fraction"]
+                s = self.summaries[name]
+                got = (
+                    s.metric,
+                    s.cutoff,
+                    s.completed,
+                    s.attempted,
+                    s.hits,
+                    f"{s.completed_mean:.6f}",
+                    f"{s.attempted_hit_rate:.6f}",
                 )
-        self.assertNotEqual(
-            self.partial["successful_only_mean"],
-            self.partial["success_and_hit_fraction"],
+                self.assertEqual(got, expected)
+
+    def test_each_comparison_has_the_documented_verdict(self):
+        for name, expected in EXPECTED_COMPARISONS.items():
+            with self.subTest(run=name):
+                v = self.verdict(name)
+                got = (
+                    v.comparable,
+                    list(v.declared),
+                    list(v.changed),
+                    list(v.undeclared),
+                    v.outputs_must_match,
+                    v.outputs_identical,
+                )
+                self.assertEqual(got, expected)
+
+    def test_case_1_baseline_hits_q00_to_q09(self):
+        hits = [q for q, score in self.summaries["baseline"].scores.items() if score]
+        self.assertEqual(hits, [f"q{i:02}" for i in range(10)])
+
+    def test_case_2_ranking_change_moves_q10_to_q14_from_0_to_1(self):
+        delta = demo.describe_delta(
+            self.verdict("ranking-change"),
+            self.summaries["baseline"],
+            self.summaries["ranking-change"],
+        )
+        self.assertEqual(
+            delta,
+            {
+                "pairs": 20,
+                "mean": 0.25,
+                "up": ["q10", "q11", "q12", "q13", "q14"],
+                "same": 15,
+                "down": [],
+            },
+        )
+        for query_id in delta["up"]:
+            self.assertEqual(self.summaries["baseline"].scores[query_id], 0)
+            self.assertEqual(self.summaries["ranking-change"].scores[query_id], 1)
+
+    def test_case_3_corpus_revision_does_not_change_outputs_but_is_still_rejected(
+        self,
+    ):
+        self.assertEqual(
+            self.runs["confounded"].outputs, self.runs["ranking-change"].outputs
+        )
+        self.assertFalse(self.verdict("confounded").comparable)
+
+    def test_case_3_declaring_the_corpus_and_index_makes_it_comparable(self):
+        verdict = compare(
+            self.runs["baseline"],
+            self.runs["confounded"],
+            ["ranking", "corpus", "index"],
+        )
+        self.assertTrue(verdict.comparable)
+
+    def test_case_4_rescore_reuses_the_baseline_outputs(self):
+        self.assertEqual(self.runs["rescore"].outputs, self.runs["baseline"].outputs)
+        self.assertEqual(self.runs["rescore"].system, self.runs["baseline"].system)
+        self.assertEqual(
+            self.runs["rescore"].manifest.outputs,
+            self.runs["baseline"].manifest.outputs,
         )
 
-    def test_timeout_with_identical_manifest_passes_compare_but_not_coverage(self):
-        # A real timeout can happen with no recorded change. The manifest check
-        # then passes, so the report must still show the missing query.
-        base = demo.make_run("baseline")
-        flaky = demo.make_run("baseline")
-        flaky["rows"][19] = dict(query_id="q19", status="timeout", output=[])
-        flaky["output_hash"] = demo.digest(flaky["rows"])
-        result = demo.compare(base, flaky, {"ranking"})
-        self.assertTrue(result["comparable"])
-        self.assertEqual(result["changed"], [])
-        self.assertFalse(result["outputs_identical"])
-        s = demo.summarize(flaky)
-        self.assertEqual((s["successful"], s["total"], s["timeouts"]), (19, 20, 1))
-        self.assertEqual(s["success_and_hit_fraction"], 0.5)
+    def test_case_4_every_relevant_entry_is_in_the_top_two_so_hit_at_3_is_1(self):
+        self.assertEqual(set(self.summaries["rescore"].scores.values()), {1})
+
+    def test_case_5_only_q19_times_out_and_it_scored_zero_in_the_baseline(self):
+        scores = self.summaries["partial"].scores
+        self.assertEqual([q for q, score in scores.items() if score is None], ["q19"])
+        self.assertEqual(self.summaries["baseline"].scores["q19"], 0)
+
+    def test_case_5_changes_no_artifact_and_is_rejected_by_its_outputs_alone(self):
+        baseline, partial = self.runs["baseline"], self.runs["partial"]
+        self.assertEqual(partial.system, baseline.system)
+        self.assertEqual(partial.scoring, baseline.scoring)
+        verdict = self.verdict("partial")
+        self.assertEqual((verdict.changed, verdict.undeclared), ((), ()))
+        self.assertTrue(verdict.outputs_must_match)
+        self.assertFalse(verdict.outputs_identical)
+        self.assertFalse(verdict.comparable)
+
+    def test_case_5_mean_rises_without_a_new_hit(self):
+        base, partial = self.summaries["baseline"], self.summaries["partial"]
+        self.assertEqual(base.hits, partial.hits)
+        self.assertEqual(partial.completed_mean, 10 / 19)
+        self.assertGreater(partial.completed_mean, base.completed_mean)
+        self.assertEqual(partial.attempted_hit_rate, base.attempted_hit_rate)
+
+    def test_the_two_rates_differ_only_in_the_timeout_case(self):
+        for name, summary in self.summaries.items():
+            with self.subTest(run=name):
+                same = summary.completed_mean == summary.attempted_hit_rate
+                self.assertEqual(same, name != "partial")
+
+    def test_delta_is_withheld_unless_it_measures_a_system_change(self):
+        base = self.summaries["baseline"]
+        for name in ("confounded", "rescore", "partial"):
+            with self.subTest(run=name):
+                delta = demo.describe_delta(
+                    self.verdict(name), base, self.summaries[name]
+                )
+                self.assertEqual(set(delta), {"withheld"})
 
 
 class ScriptRunTest(unittest.TestCase):
-    """Runs the real command twice and inspects what it wrote."""
+    """Runs the real command twice and checks what it printed and wrote."""
 
     @classmethod
     def setUpClass(cls):
@@ -445,6 +344,7 @@ class ScriptRunTest(unittest.TestCase):
         cls.second = run_script()
         cls.second_files = read_outputs() if cls.second.returncode == 0 else {}
         cls.report = json.loads(cls.second_files.get("report.json", b"{}"))
+        cls.stdout = cls.second.stdout
 
     def test_command_exits_cleanly(self):
         for result in (self.first, self.second):
@@ -452,177 +352,157 @@ class ScriptRunTest(unittest.TestCase):
             self.assertEqual(result.stderr, "")
 
     def test_writes_five_bundles_and_a_report(self):
-        expected = {f"{name}.json" for name in BUNDLES} | {"report.json"}
+        expected = {f"{name}.json" for name in NAMES} | {"report.json"}
         self.assertEqual(set(self.second_files), expected)
 
-    def test_regeneration_is_idempotent(self):
-        self.assertEqual(
-            self.first_files["report.json"], self.second_files["report.json"]
-        )
+    def test_a_second_run_writes_the_same_bytes_and_prints_the_same_text(self):
         self.assertEqual(self.first_files, self.second_files)
         self.assertEqual(self.first.stdout, self.second.stdout)
 
-    def test_report_has_all_five_cases(self):
-        summaries = self.report["summaries"]
-        self.assertEqual(tuple(summaries), BUNDLES)
-        got = {
-            name: (
-                s["evaluator"],
-                s["cutoff"],
-                s["successful"],
-                s["total"],
-                f"{s['successful_only_mean']:.6f}",
-                f"{s['success_and_hit_fraction']:.6f}",
-            )
-            for name, s in summaries.items()
-        }
-        self.assertEqual(
-            got,
-            {
-                "baseline": ("hit_at_1", 1, 20, 20, "0.500000", "0.500000"),
-                "ranking-change": ("hit_at_1", 1, 20, 20, "0.750000", "0.750000"),
-                "confounded": ("hit_at_1", 1, 20, 20, "0.750000", "0.750000"),
-                "rescore": ("hit_at_3", 3, 20, 20, "1.000000", "1.000000"),
-                "partial": ("hit_at_1", 1, 19, 20, "0.526316", "0.500000"),
-            },
-        )
+    def test_output_is_the_same_with_assert_disabled(self):
+        optimized = run_script("-O")
+        self.assertEqual(optimized.returncode, 0, optimized.stderr)
+        self.assertEqual(optimized.stdout, self.stdout)
+        self.assertEqual(read_outputs(), self.second_files)
 
-    def test_report_comparisons(self):
-        comparisons = self.report["comparisons"]
-        verdicts = {
-            name: (c["comparable"], c["allowed"], c["unexpected"])
-            for name, c in comparisons.items()
-        }
-        self.assertEqual(
-            verdicts,
-            {
-                "ranking": (True, ["ranking"], []),
-                "confounded": (False, ["ranking"], ["corpus", "index"]),
-                "evaluator": (True, ["evaluator"], []),
-                "partial": (False, ["ranking"], ["execution"]),
-            },
-        )
-        self.assertTrue(comparisons["evaluator"]["outputs_identical"])
-
-    def test_report_paired_ranking_deltas(self):
-        deltas = self.report["paired_ranking_deltas"]
-        self.assertEqual(len(deltas), 20)
-        self.assertEqual(
-            [d["query_id"] for d in deltas if d["delta"] == 1],
-            ["q10", "q11", "q12", "q13", "q14"],
-        )
-        self.assertEqual(sum(1 for d in deltas if d["delta"] == 0), 15)
-        self.assertEqual(sum(d["delta"] for d in deltas) / len(deltas), 0.25)
+    def test_output_is_the_same_from_another_working_directory(self):
+        with tempfile.TemporaryDirectory() as elsewhere:
+            result = run_script(cwd=elsewhere)
+        self.assertEqual(result.stdout, self.stdout)
+        self.assertEqual(read_outputs(), self.second_files)
 
     def test_report_labels_the_fixture_as_fictional(self):
         self.assertEqual(
             self.report["fixture"],
-            dict(description="fictional fixture", queries=20, catalog_entries=30),
+            {"description": "fictional fixture", "queries": 20, "catalog_entries": 30},
+        )
+        self.assertIn("(fictional fixture: 20 queries, 30", self.stdout.splitlines()[0])
+
+    def test_report_has_all_five_runs_with_exact_numbers(self):
+        runs = self.report["runs"]
+        self.assertEqual(tuple(runs), NAMES)
+        got = {
+            name: (
+                run["metric"],
+                run["cutoff"],
+                run["completed"],
+                run["attempted"],
+                run["hits"],
+                f"{run['completed_mean']:.6f}",
+                f"{run['attempted_hit_rate']:.6f}",
+            )
+            for name, run in runs.items()
+        }
+        self.assertEqual(got, EXPECTED_RUNS)
+
+    def test_report_keeps_a_score_or_null_for_every_attempted_query(self):
+        for name, run in self.report["runs"].items():
+            with self.subTest(run=name):
+                self.assertEqual(len(run["scores"]), 20)
+                self.assertLessEqual(set(run["scores"].values()), {0, 1, None})
+        self.assertIsNone(self.report["runs"]["partial"]["scores"]["q19"])
+
+    def test_report_has_the_four_comparisons(self):
+        self.assertEqual(self.report["baseline"], "baseline")
+        got = {
+            name: (
+                c["comparable"],
+                c["declared"],
+                c["changed"],
+                c["undeclared"],
+                c["outputs_must_match"],
+                c["outputs_identical"],
+            )
+            for name, c in self.report["comparisons"].items()
+        }
+        self.assertEqual(got, EXPECTED_COMPARISONS)
+
+    def test_report_has_a_delta_only_for_the_valid_ranking_comparison(self):
+        deltas = {
+            name: c["per_query_delta"] for name, c in self.report["comparisons"].items()
+        }
+        self.assertEqual(
+            deltas["ranking-change"],
+            {
+                "pairs": 20,
+                "mean": 0.25,
+                "up": ["q10", "q11", "q12", "q13", "q14"],
+                "same": 15,
+                "down": [],
+            },
+        )
+        for name in ("confounded", "rescore", "partial"):
+            self.assertEqual(set(deltas[name]), {"withheld"})
+
+    def test_report_records_the_refused_edit(self):
+        self.assertEqual(
+            self.report["tamper_check"],
+            {
+                "bundle": "baseline.json",
+                "edit": "one label",
+                "refused": "baseline: content does not match its manifest: labels",
+            },
         )
 
-    def test_bundles_on_disk_verify_and_match_the_report(self):
-        for name in BUNDLES:
+    def test_bundles_on_disk_load_and_reproduce_the_report(self):
+        for name in NAMES:
             with self.subTest(bundle=name):
-                bundle = json.loads(self.second_files[f"{name}.json"])
-                summary = bundle.pop("summary")
-                demo.verify(bundle)
-                self.assertEqual(summary, self.report["summaries"][name])
-                self.assertEqual(demo.summarize(bundle), summary)
-
-    def test_bundle_holds_artifacts_manifest_rows_and_summary(self):
-        for name in BUNDLES:
-            with self.subTest(bundle=name):
-                bundle = json.loads(self.second_files[f"{name}.json"])
+                run = load(OUT / f"{name}.json")
+                self.assertEqual(run.name, name)
+                summary = summarize(run)
+                reported = self.report["runs"][name]
+                self.assertEqual(summary.scores, reported["scores"])
+                self.assertEqual(summary.completed_mean, reported["completed_mean"])
                 self.assertEqual(
-                    set(bundle),
-                    {"name", "artifacts", "manifest", "rows", "output_hash", "summary"},
+                    summary.attempted_hit_rate, reported["attempted_hit_rate"]
                 )
-                self.assertEqual(bundle["name"], name)
 
-    def test_summary_reports_coverage_fields_and_per_query_status(self):
-        for name, summary in self.report["summaries"].items():
-            with self.subTest(run=name):
-                for key in ("total", "successful", "timeouts", "rows"):
-                    self.assertIn(key, summary)
-                for row in summary["rows"]:
-                    self.assertEqual(set(row), {"query_id", "status", "score"})
+    def test_an_edited_bundle_on_disk_is_refused(self):
+        edits = {
+            "labels": lambda b: b["scoring"]["labels"].update(q19=["b20"]),
+            "corpus": lambda b: b["system"]["corpus"][0].update(revision=2),
+            "ranking": lambda b: b["system"]["ranking"].update(relevant_first=20),
+            "outputs": lambda b: b["outputs"][19].update(results=["b19", "b20", "b21"]),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            for name, change in edits.items():
+                with self.subTest(edit=name):
+                    bundle = json.loads(self.second_files["baseline.json"])
+                    change(bundle)
+                    path = Path(directory) / "edited.json"
+                    path.write_text(json.dumps(bundle))
+                    with self.assertRaisesRegex(RecordError, f"manifest: {name}$"):
+                        load(path)
 
-    def test_edited_bundle_on_disk_fails_verification(self):
-        bundle = json.loads(self.second_files["baseline.json"])
-        bundle.pop("summary")
-        bundle["artifacts"]["labels"]["q19"] = ["b20"]
-        with self.assertRaisesRegex(ValueError, "artifact hash mismatch: labels"):
-            demo.verify(bundle)
-        bundle = json.loads(self.second_files["baseline.json"])
-        bundle["rows"][19]["output"] = ["b19", "b00"]
-        with self.assertRaisesRegex(ValueError, "output hash mismatch"):
-            demo.verify(bundle)
+    def test_stdout_is_the_report_rendered_plus_one_closing_line(self):
+        closing = "\n\nWrote 5 run bundles and report.json to results/evaluation/\n"
+        self.assertEqual(self.stdout, demo.render(self.report) + closing)
+
+    def test_stdout_table_labels_metric_cutoff_and_both_rates_for_each_run(self):
+        self.assertIn("\n\n" + EXPECTED_TABLE + "\n", self.stdout)
+
+    def test_stdout_defines_both_rates(self):
+        self.assertIn(
+            "\ncompleted-query mean     = hits / completed queries\n"
+            "attempted-query hit rate = hits / attempted queries (success-and-hit)\n",
+            self.stdout,
+        )
 
     def test_stdout_reports_each_case(self):
-        blocks = re.split(r"\n\n(?=\[\d/5\] )", self.second.stdout)
-        self.assertEqual(len(blocks), 6)
-        expected = {
-            "[1/5] baseline": [
-                "metric and cutoff:        Hit@1 (k=1)",
-                "completed / total:        20 / 20; timeouts: none",
-                "completed-query mean:     0.500000 (10/20)",
-                "attempted-query hit rate: 0.500000 (10/20)",
-                "comparison:               reference",
-            ],
-            "[2/5] ranking-change": [
-                "metric and cutoff:        Hit@1 (k=1)",
-                "completed / total:        20 / 20; timeouts: none",
-                "completed-query mean:     0.750000 (15/20)",
-                "attempted-query hit rate: 0.750000 (15/20)",
-                "comparison vs baseline:   comparable; declared change: ranking",
-                "unexpected changes:       none",
-                "paired ranking delta:     mean +0.250000; improved 5; unchanged 15;"
-                " regressed 0",
-                "improved queries:         q10, q11, q12, q13, q14",
-            ],
-            "[3/5] confounded": [
-                "metric and cutoff:        Hit@1 (k=1)",
-                "completed / total:        20 / 20; timeouts: none",
-                "completed-query mean:     0.750000 (15/20)",
-                "attempted-query hit rate: 0.750000 (15/20)",
-                "comparison vs baseline:   rejected; declared change: ranking",
-                "changed artifacts:        corpus, index, ranking",
-                "unexpected changes:       corpus, index",
-                "paired ranking delta:     not reported; comparison rejected",
-            ],
-            "[4/5] rescore": [
-                "metric and cutoff:        Hit@3 (k=3)",
-                "completed / total:        20 / 20; timeouts: none",
-                "completed-query mean:     1.000000 (20/20)",
-                "attempted-query hit rate: 1.000000 (20/20)",
-                "comparison vs baseline:   comparable; declared change: evaluator",
-                "changed artifacts:        evaluator",
-                "outputs vs baseline:      identical",
-                "paired ranking delta:     not reported; not a ranking comparison",
-            ],
-            "[5/5] partial": [
-                "metric and cutoff:        Hit@1 (k=1)",
-                "completed / total:        19 / 20; timeouts: q19",
-                "completed-query mean:     0.526316 (10/19)",
-                "attempted-query hit rate: 0.500000 (10/20)",
-                "comparison vs baseline:   rejected; declared change: ranking",
-                "unexpected changes:       execution",
-                "paired ranking delta:     not reported; comparison rejected",
-            ],
-        }
-        for block, (title, lines) in zip(blocks[1:], expected.items()):
+        blocks = re.split(r"\n\n(?=\[\d/5\] |Tamper check)", self.stdout)
+        self.assertEqual(len(blocks), 7)
+        for block, (title, lines) in zip(blocks[1:6], EXPECTED_CASE_LINES.items()):
             with self.subTest(case=title):
-                self.assertTrue(block.startswith(title + ":"), block)
+                self.assertEqual(block.splitlines()[0], title)
                 for line in lines:
                     self.assertIn("\n  " + line, block)
 
-    def test_stdout_is_the_rendered_report(self):
-        self.assertTrue(self.second.stdout.startswith(demo.render(self.report) + "\n"))
-        self.assertTrue(
-            self.second.stdout.endswith(
-                "\nSelf-checks passed. Wrote 5 run bundles and report.json"
-                " under results/evaluation/\n"
-            )
+    def test_stdout_shows_the_refused_edit(self):
+        self.assertIn(
+            "\nTamper check: one label edited in a copy of baseline.json\n"
+            "  refused on load:    baseline: content does not match its manifest:"
+            " labels\n",
+            self.stdout,
         )
 
     def test_readme_expected_output_matches_a_real_run(self):
@@ -630,15 +510,36 @@ class ScriptRunTest(unittest.TestCase):
             r"```text\n(Evaluation report .*?)```", README.read_text(), re.DOTALL
         )
         self.assertEqual(len(blocks), 1, "README needs one expected-output block")
-        self.assertEqual(blocks[0], self.second.stdout)
+        self.assertEqual(blocks[0], self.stdout)
 
+    def test_readme_usage_example_prints_what_the_readme_shows(self):
+        text = README.read_text()
+        code = re.findall(r"```python\n(.*?)```", text, re.DOTALL)
+        shown = re.findall(r"```text\n(comparable: .*?)```", text, re.DOTALL)
+        self.assertEqual((len(code), len(shown)), (1, 1))
+        result = subprocess.run(
+            [sys.executable, "-c", code[0]],
+            capture_output=True,
+            text=True,
+            cwd=EXAMPLES,
+            check=False,
+        )
+        self.assertEqual((result.stdout, result.stderr), (shown[0], ""))
 
-class OptimizedModeTest(unittest.TestCase):
-    def test_dash_O_is_refused_because_it_disables_the_self_checks(self):
-        result = run_script("-O")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Run without -O", result.stderr)
-        self.assertNotIn("Self-checks passed", result.stdout)
+    def test_readme_layout_lists_every_source_file(self):
+        layout = re.findall(
+            r"```text\n(\.gitignore\n.*?)```", README.read_text(), re.DOTALL
+        )
+        self.assertEqual(len(layout), 1)
+        listed = {line.split()[0] for line in layout[0].splitlines()}
+        sources = {
+            path.relative_to(ROOT).as_posix()
+            for folder in ("examples", "tests")
+            for path in (ROOT / folder).glob("*.py")
+        }
+        self.assertLessEqual(sources, listed)
+        for entry in listed:
+            self.assertTrue((ROOT / entry).exists(), entry)
 
 
 if __name__ == "__main__":
