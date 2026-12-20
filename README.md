@@ -387,6 +387,7 @@ The digest hashes the JSON text that Python writes. `1` and `1.0` have different
 
 ```text
 .gitignore
+LICENSE                        The MIT License.
 README.md
 examples/repro_eval.py         The module. Copy this file.
 examples/evaluation_runs.py    The demo. Five runs on a fictional fixture.
@@ -396,3 +397,7 @@ results/evaluation/            Written by the demo when you run it. Not tracked.
 ```
 
 The tag `v1.0.0` holds the earlier single-file version of this demo. Commit `db52c2d` holds the version without stage traces.
+
+## License
+
+This repository is under the MIT License. The file `LICENSE` has the text. The license requires every copy to include the copyright notice and the permission notice. If you copy `examples/repro_eval.py` into your project, copy `LICENSE` too.
