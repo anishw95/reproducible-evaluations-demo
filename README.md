@@ -321,6 +321,8 @@ print("same outputs digest:", capped.manifest.outputs == full.manifest.outputs)
 reordered = run("reordered", wide[::-1])
 print("full run:", stage_diff(full, reordered).diverged)
 print("capped run:", stage_diff(capped, reordered).diverged)
+shortened = run("shortened", wide[:20])
+print("shortened run:", stage_diff(shortened, reordered).diverged)
 ```
 
 The example prints these lines:
@@ -330,12 +332,15 @@ marker: {'truncated': True, 'size_bytes': 401, 'max_bytes': 256}
 same outputs digest: True
 full run: {'q1': Divergence(stage='retrieve', id_overlap=(40, 40))}
 capped run: {'q1': Divergence(stage='retrieve', id_overlap=None)}
+shortened run: {'q1': Divergence(stage='retrieve', id_overlap=(20, 40))}
 ```
 
 Read a marker as "not kept", never as an empty value:
 
 - The digest in the marker still shows whether two runs had the same value. The capped run has the same `outputs` digest as the full run, and `stage_diff` still finds the stage that differs.
 - The marker does not have the ids, so the id overlap is `None`. Code that read the marker as an empty list would report an overlap of 0 of 40, for two runs that have the same 40 ids.
+
+`cap` replaces a whole value or no part of it. The last line of the example shows why. The `shortened` run records only the first 20 of the 40 ids at `retrieve` and at `rank`. A cap that shortened a list to fit would produce the same trace. The overlap with the reordered run is 20 of 40, and nothing in the trace of the `shortened` run says that 20 ids are missing.
 
 The size of a value is the length of its JSON text in bytes. A value that is no larger than its marker stays, so a cap never makes the JSON text of a value longer. A marker takes about 125 bytes.
 

@@ -502,9 +502,10 @@ def cap(run: Run, max_bytes: int) -> Run:
 
     The size of a value is the length in bytes of the JSON text that digest()
     hashes. cap() replaces a value over max_bytes, under the same name, with
-    a marker that keeps the size and the digest of the value. Read a marker
-    as "not kept", never as an empty value. The digest in the marker still
-    shows whether two runs had the same value.
+    a marker that keeps the size and the digest of the value. It replaces a
+    whole value or no part of it, because nothing marks a shortened list as
+    incomplete. Read a marker as "not kept", never as an empty value. The
+    digest in the marker still shows whether two runs had the same value.
 
     A value that is no larger than its marker stays, so a cap never makes
     the JSON text of a value longer. cap() returns the run itself when it has
