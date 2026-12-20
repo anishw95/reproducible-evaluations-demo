@@ -1109,7 +1109,8 @@ for wrong in (
             for path in (ROOT / folder).glob("*.py")
         }
         self.assertEqual(
-            listed, sources | {".gitignore", "README.md", "results/evaluation/"}
+            listed,
+            sources | {".gitignore", "LICENSE", "README.md", "results/evaluation/"},
         )
         for entry in listed:
             self.assertTrue((ROOT / entry).exists(), entry)
