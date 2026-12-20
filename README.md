@@ -4,7 +4,7 @@ Companion code for the DZone tutorial "Designing reproducible evaluations for se
 
 Four evaluation runs each report a higher completed-query mean than a baseline. Only one of them shows that search got better. This repository has the code that tells the four apart and that shows, stage by stage, where each run differs from the baseline:
 
-- `examples/repro_eval.py` is a module that you can copy into your own project. The module records what went into a run, and it checks a comparison against the change that you declared. Two more functions report two hit rates with different denominators and find the first stage where each query differs between two runs.
+- `examples/repro_eval.py` is a module that you can copy into your own project. The module records what went into a run, and it checks a comparison against the change that you declared. `summarize` reports two hit rates with different denominators, and `stage_diff` finds the first stage where each query differs between two runs.
 - `examples/evaluation_runs.py` builds five runs from a fictional fixture of 20 queries and 30 catalog entries, then prints a report.
 
 The fixture is authored to show the mechanics. No search engine runs and no clock runs. Its numbers are not evidence that any ranking technique works.
@@ -120,21 +120,21 @@ The blocks below the table compare each run with the baseline:
 | `rescore` | The evaluator. The outputs are the baseline outputs. | `evaluator` | Comparable. The outputs are identical, so the system did not change. |
 | `partial` | No artifact. One query times out. | None. It is a rerun. | Rejected. No artifact changed, so the outputs had to match the baseline, and they did not. |
 
-The `outputs` line applies one rule on its own. Outputs may change only when a declared system artifact changed. In `confounded` the line reads `changed (allowed: ...)`, and the verdict is still rejected, because two more artifacts changed and the comparison did not declare them.
+The `outputs` line applies one rule on its own. Outputs may change only when a declared system artifact changed. In `confounded` the line reads `changed (allowed: ...)`, and the verdict is still rejected. Two more artifacts changed, and the comparison did not declare them.
 
 Each output carries a stage trace, which records what the `retrieve`, `rank`, and `cut` stages returned for that query. The last lines of each block are the stage lines. They compare those traces with the baseline traces:
 
 - **coverage** names the stage where a query timed out. In `partial`, `q19` timed out at `rank`, so its trace has no `cut` stage.
 - **rows that differ** counts the output rows that differ from the baseline rows. A run stores one output row for each query. As stored, every row of a new execution differs, because each execution has a new `request_id` and a new `elapsed_ms` in every stage. As compared, the rows leave those two attributes out. The module calls that form normalized. The `rescore` run stores the baseline rows, so both counts are 0.
 - **first divergence** counts, for each stage, the queries that first differ from the baseline at that stage. It also says how many queries have a trace in both runs.
-- **first at** lists those queries. The fraction after each query is its id overlap. The first number counts the ids that both runs have at that stage, and the second number counts the ids that either run has. With `5/5`, both runs have the same five ids at that stage, so the stage differs in something else, such as the order of the ids or their scores. With `4/6`, each run has five ids, and one of them is not in the other run. The report prints `unknown` when the stage failed in one run, or when one run has no list of ids there, for example after `cap` replaced the list. An unknown overlap is not an overlap of 0. A stage that completed with an empty list has a known overlap, such as `0/5`.
+- **first at** lists those queries. The fraction after each query is its id overlap. The first number counts the ids that both runs have at that stage, and the second number counts the ids that either run has. With `5/5`, both runs have the same five ids at that stage. The stage then differs in something else, such as the order of the ids or their scores. In this report, `4/6` means that each run has five ids, and one of them is not in the other run. The report prints `unknown` when the stage failed in one run. It also prints `unknown` when one run has no list of ids at that stage, for example after `cap` replaced the list. An unknown overlap is not an overlap of 0. A stage that completed with an empty list has a known overlap, such as `0/5`.
 
 The stage lines add these facts to the verdicts:
 
 | Run | First stage that differs | What the stage shows |
 | :---- | :---- | :---- |
 | `ranking-change` | `rank`, for `q10` to `q14` | The ranking change altered the `rank` stage and left `retrieve` unchanged. The five queries are the five whose score rose. |
-| `confounded` | `retrieve` for four queries, `rank` for four more | A ranking change cannot alter what `retrieve` returns. The four queries at `retrieve` got a different candidate from the new corpus. One of them is `q12`, whose score also rose. |
+| `confounded` | `retrieve` for four queries, `rank` for four more | In this pipeline, a ranking change cannot alter what `retrieve` returns. The four queries at `retrieve` got a different candidate from the new corpus. One of them is `q12`, whose score also rose. |
 | `rescore` | None | Every stage of every query is identical. |
 | `partial` | `rank`, for `q19` | The query failed at `rank`. The rerun reproduced every stage of the other 19 queries. |
 
@@ -179,7 +179,7 @@ A stage can record these attributes:
 | :---- | :---- | :---- |
 | `ids` | A list of strings. The ids that the stage returned, best first. | Yes |
 | `scores` | A list of numbers. The scores that the stage recorded. | Yes |
-| `elapsed_ms` | A number. The time that the stage took, in milliseconds. No rerun repeats a clock reading. | No |
+| `elapsed_ms` | A number. The time that the stage took, in milliseconds. A rerun measures it again. | No |
 | `request_id` | A string. The id of the request. Every execution assigns a new one. | No |
 
 A rerun of the same system must repeat every compared attribute. Keep the set of attributes that are not compared small, because a comparison cannot detect a change in an attribute that it leaves out. `tests/test_repro_eval.py` fails if that set changes, and `tests/test_evaluation_runs.py` fails if this table differs from the code. When a value has the wrong shape, the error quotes the **Holds** text of its attribute.
@@ -258,14 +258,14 @@ To adapt the module:
 - Put every input that can change the outputs in `system`. Examples are the query set, the corpus snapshot, the index, the ranking or model configuration, the prompt, the code revision, and the environment. For a large input, store its digest in place of the content.
 - Put every input that scores the outputs in `scoring`. The module needs `labels` and `evaluator`. You can add more, such as a judge prompt.
 - Write one `Output` for each labeled query, including each query that failed. Use `TIMEOUT` with empty results for a query that did not finish.
-- Record the trace while the query executes. Write one `Stage` for each stage that ran, and end the trace at the stage that failed. Do not rebuild a trace afterward from the results.
-- Pass `compare` the list of artifact names that the experiment is allowed to change, or an empty list for a rerun.
+- Record the trace while the query executes. Write one `Stage` for each stage that ran, and end the trace at the stage that failed. Give that stage the status `TIMEOUT`. Do not rebuild a trace afterward from the results.
+- Pass `compare` the list of artifact names that the experiment is allowed to change. For a rerun, the list is empty.
 - Use `save` and `load` to keep each run as a JSON bundle.
 - Change `hit_at_k`, `summarize`, and the evaluator check in `Run` to score with a metric other than Hit@k.
 
 ### Adapt the contract to your pipeline
 
-The example above uses the stages `retrieve`, `rank`, and `cut`, as the module ships them. For another pipeline, edit `STAGES` and `ATTRIBUTES` in your copy of `examples/repro_eval.py`. No other line of the module names a stage. For a pipeline that parses a query, retrieves passages, and writes an answer, the contract can read:
+The example above uses the stages `retrieve`, `rank`, and `cut`, as the module ships them. For another pipeline, edit `STAGES` and `ATTRIBUTES` in your copy of `examples/repro_eval.py`. No function of the module names a stage. For a pipeline that parses a query, retrieves passages, and writes an answer, the contract can read:
 
 ```python
 PARSE, RETRIEVE, ANSWER = "parse", "retrieve", "answer"
@@ -275,13 +275,17 @@ STAGES = (PARSE, RETRIEVE, ANSWER)
 ATTRIBUTES = {
     IDS: Attribute("A list of strings. The ids of the stage.", True, _is_id_list),
     TEXT: Attribute("A string. The text that the stage wrote.", True, _is_text),
-    ELAPSED_MS: Attribute("A number. The time that the stage took.", False, _is_number),
+    ELAPSED_MS: Attribute(
+        "A number. The time that the stage took. A rerun measures it again.",
+        False,
+        _is_number,
+    ),
 }
 ```
 
 Keep `IDS` in the contract. The module reads it to check the results of a query and to count the id overlap. `tests/test_evaluation_runs.py` applies this edit to the module and compares two runs of the new stages.
 
-Then record each trace by these rules. `Stage` checks the names and the values of one stage, and its error names the stage. `Output` checks the rest, and its error names the query. An error from `load` names the query in both cases:
+`Stage` checks the names and the values of one stage, and its error names the stage. `Output` checks the rest, and its error names the query. When `load` reads a bundle, it puts the query id in front of an error from `Stage`. Record each trace by these rules:
 
 1. Write one `Stage` for each stage that ran, in the order of `STAGES`, from the first stage on.
 2. Give every stage the status `OK`, except a last stage that failed. The last stage has the status of the output.
@@ -290,7 +294,7 @@ Then record each trace by these rules. `Stage` checks the names and the values o
 
 ## Cap large trace values
 
-A stage that returns thousands of ids makes a large trace. `cap(run, max_bytes)` returns a copy of a run in which a marker replaces each trace value that is larger than `max_bytes` and larger than the marker. The marker keeps the size of the value and its SHA-256 digest. In this example, two stages return 40 ids. The example caps the run at 256 bytes, and compares it with a run that returns the same ids in the opposite order:
+A stage that returns thousands of ids makes a large trace. `cap(run, max_bytes)` returns a copy of a run in which a marker replaces each trace value that is larger than `max_bytes` and larger than the marker. The marker keeps the size of the value and its SHA-256 digest. In this example, two stages return 40 ids. The example makes a copy of the run with a cap of 256 bytes, and compares the copy with a run that returns the same ids in the opposite order:
 
 ```python
 from repro_eval import CUT, IDS, OK, RANK, RETRIEVE
@@ -351,7 +355,7 @@ The size of a value is the length of its JSON text in bytes. A value that is no 
 The demo writes six files under `results/evaluation/`:
 
 - `baseline.json`, `ranking-change.json`, `confounded.json`, `rescore.json`, and `partial.json` are the run bundles. Each bundle holds the run name, the system artifacts, the scoring artifacts, the outputs with their traces, and a manifest of SHA-256 digests.
-- `report.json` holds the fixture sizes, the summary of each run with a score for each query, the four comparisons with their stage diffs, and the result of the tamper check.
+- `report.json` holds the fixture sizes and the summary of each run, with a score for each query. It also holds the four comparisons with their stage diffs, and the result of the tamper check.
 
 The repository does not track `results/`. The demo writes these files when you run it, and a second run writes the same bytes. A bundle that an earlier version of the module wrote does not load, because its rows and its manifest have an earlier form. Run the demo again to write new bundles. Each bundle records a digest of the two source files and your Python version, so the bundles differ between Python versions. `report.json` and the printed report do not.
 
@@ -367,7 +371,7 @@ python3 -m unittest discover -s tests
 
 ## What the checks cannot prove
 
-A passing comparison means that the recorded artifacts match the declared change. It cannot detect a dependency that you did not record. A trace closes part of that gap. A change that no digest records still shows in the stage diff when the change alters what a stage returns.
+A passing comparison means that the recorded artifacts match the declared change. It cannot detect a dependency that you did not record. A change that no digest records still shows in the stage diff when the change alters what a stage returns.
 
 A comparable verdict does not mean that every query completed. When a declared system change lets the outputs differ, a timeout is one more difference. Read the coverage line and the attempted-query hit rate before you read the completed-query mean.
 

@@ -79,8 +79,8 @@ class Attribute:
     """One attribute that a stage may record.
 
     holds says what shape the value has and what it means. compared is False
-    only for a value that a rerun of the same system cannot repeat. In that
-    case, holds says why. accepts checks the shape of a value.
+    only for a value that a rerun of the same system is not expected to
+    repeat. In that case, holds says why. accepts checks the shape of a value.
     """
 
     holds: str
@@ -106,7 +106,7 @@ ATTRIBUTES = {
     ),
     ELAPSED_MS: Attribute(
         "A number. The time that the stage took, in milliseconds."
-        " No rerun repeats a clock reading.",
+        " A rerun measures it again.",
         False,
         _is_number,
     ),
@@ -177,7 +177,7 @@ class Output:
 
     status is OK or TIMEOUT. results holds the ranked ids, best first, and
     is empty for a query that timed out. trace holds one Stage for each stage
-    that ran, or is empty when no trace was recorded.
+    that ran, or is empty when the run recorded no trace.
 
     A recorded trace must agree with the rest of the output. Its stages
     follow STAGES from the first stage, and only the last stage may time out.
@@ -411,8 +411,8 @@ def normalize(output: Output) -> dict[str, Any]:
     """Return the part of an output that a rerun must reproduce.
 
     The normalized form leaves out the attributes that the contract does not
-    compare, and it gives each compared value as its digest. So the marker
-    that cap() leaves in place of a value normalizes like that value.
+    compare, and it gives each compared value as its digest. The marker that
+    cap() leaves in place of a value therefore normalizes like that value.
     """
     return {
         "status": output.status,
@@ -469,8 +469,8 @@ def stage_diff(baseline: Run, candidate: Run) -> StageDiff:
     """Find the first stage where each query differs between two runs.
 
     The function matches queries by id, not by position, and it compares
-    stages in their normalized form. So an attribute that the contract does
-    not compare is never a difference.
+    stages in their normalized form. An attribute that the contract does not
+    compare is therefore never a difference.
     """
     others = {output.query_id: output for output in candidate.outputs}
     identical, diverged, untraced, unpaired = [], {}, [], []
@@ -649,7 +649,7 @@ def parse(bundle: dict[str, Any]) -> Run:
 
 def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Build one JSON object. json.loads() keeps the last of two equal names
-    and raises no error, so a file could hold a value that no check reads."""
+    and raises no error, so a file can hold a value that no check reads."""
     names = Counter(name for name, _ in pairs)
     if repeated := {name for name, count in names.items() if count > 1}:
         raise ValueError(f"a name occurs twice in one object: {_names(repeated)}")
