@@ -227,8 +227,8 @@ class Output:
 
 @dataclass(frozen=True)
 class Manifest:
-    """The name of a run, one digest per artifact, grouped as the run groups
-    them, and two digests of the output rows.
+    """The digests of one run: one for its name, one per artifact, grouped as
+    the run groups them, and two for its output rows.
 
     outputs covers the rows as compared, which is the normalized form that
     normalize() returns. A rerun must reproduce that form. rows covers the
@@ -316,7 +316,7 @@ class Run:
     def manifest(self) -> Manifest:
         """Hash the current content. A Run does not store its manifest."""
         return Manifest(
-            name=self.name,
+            name=digest(self.name),
             system={name: digest(self.system[name]) for name in sorted(self.system)},
             scoring={name: digest(self.scoring[name]) for name in sorted(self.scoring)},
             outputs=digest({out.query_id: normalize(out) for out in self.outputs}),

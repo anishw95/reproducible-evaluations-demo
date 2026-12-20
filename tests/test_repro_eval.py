@@ -358,10 +358,12 @@ class ManifestTest(unittest.TestCase):
     def test_equal_runs_have_equal_manifests(self):
         self.assertEqual(tiny_run().manifest, tiny_run().manifest)
 
-    def test_a_manifest_names_its_run_and_the_name_changes_no_digest(self):
+    def test_a_manifest_has_a_digest_of_the_name_and_no_other_digest_depends_on_it(
+        self,
+    ):
         first, second = tiny_run("a").manifest, tiny_run("b").manifest
-        self.assertEqual((first.name, second.name), ("a", "b"))
-        self.assertEqual(replace(second, name="a"), first)
+        self.assertEqual((first.name, second.name), (digest("a"), digest("b")))
+        self.assertEqual(replace(second, name=digest("a")), first)
         self.assertEqual(first.changed(second), set())
 
     def test_changing_one_artifact_changes_only_its_digest(self):
@@ -444,7 +446,7 @@ class BundleTest(unittest.TestCase):
         self.assertEqual(
             set(bundle["manifest"]), {"name", "system", "scoring", "outputs", "rows"}
         )
-        self.assertEqual(bundle["manifest"]["name"], bundle["name"])
+        self.assertEqual(bundle["manifest"]["name"], digest(bundle["name"]))
 
     def test_an_edit_to_any_artifact_is_refused_by_name(self):
         edits = {
@@ -655,6 +657,15 @@ class BundleTest(unittest.TestCase):
         query = bundle["outputs"][1]["query_id"]
         problem = f"^{query}: retrieve: the value of scores does not fit"
         with self.assertRaisesRegex(RecordError, problem):
+            load(self.path)
+
+    def test_a_bundle_with_a_new_name_in_every_place_is_refused(self):
+        # The manifest holds a digest of the name, so a new name needs a new
+        # digest, like any other edit.
+        text = self.path.read_text()
+        self.assertEqual(text.count('"tiny"'), 1)
+        self.path.write_text(text.replace('"tiny"', '"other"'))
+        with self.assertRaisesRegex(RecordError, "^other: .* its manifest: name$"):
             load(self.path)
 
     def test_a_file_with_a_name_twice_in_one_object_is_refused(self):

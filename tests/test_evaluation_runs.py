@@ -922,7 +922,7 @@ class ScriptRunTest(unittest.TestCase):
                 set(bundle["manifest"]),
                 {"name", "system", "scoring", "outputs", "rows"},
             )
-            self.assertEqual(bundle["manifest"]["name"], name)
+            self.assertEqual(bundle["manifest"]["name"], digest(name))
             for row in bundle["outputs"]:
                 with self.subTest(bundle=name, query=row["query_id"]):
                     stages = [stage["name"] for stage in row["trace"]]
