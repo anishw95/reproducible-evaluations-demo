@@ -920,7 +920,7 @@ class ScriptRunTest(unittest.TestCase):
             bundle = json.loads(self.second_files[f"{name}.json"])
             self.assertEqual(
                 set(bundle["manifest"]),
-                {"name", "system", "scoring", "outputs", "rows"},
+                {"name", "system", "scoring", "outputs", "rows", "seal"},
             )
             self.assertEqual(bundle["manifest"]["name"], digest(name))
             for row in bundle["outputs"]:

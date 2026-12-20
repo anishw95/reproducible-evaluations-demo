@@ -231,12 +231,16 @@ class Output:
 @dataclass(frozen=True)
 class Manifest:
     """The digests of one run: one for its name, one per artifact, grouped as
-    the run groups them, and two for its output rows.
+    the run groups them, two for its output rows, and a seal.
 
     outputs covers the rows as compared, which is the normalized form that
     normalize() returns. A rerun must reproduce that form. rows covers the
     rows as stored, with every attribute, so load() notices an edit to any
     attribute.
+
+    seal covers every other entry of the manifest. An edit that removes an
+    artifact together with its entry, or moves both to the other group,
+    leaves every other digest valid. The seal then no longer matches.
     """
 
     name: str
@@ -244,6 +248,7 @@ class Manifest:
     scoring: dict[str, str]
     outputs: str
     rows: str
+    seal: str
 
     def changed(self, other: Manifest) -> set[str]:
         """Name every artifact that differs in digest or group, or that only
@@ -318,13 +323,16 @@ class Run:
     @property
     def manifest(self) -> Manifest:
         """Hash the current content. A Run does not store its manifest."""
-        return Manifest(
-            name=digest(self.name),
-            system={name: digest(self.system[name]) for name in sorted(self.system)},
-            scoring={name: digest(self.scoring[name]) for name in sorted(self.scoring)},
-            outputs=digest({out.query_id: normalize(out) for out in self.outputs}),
-            rows=digest([asdict(output) for output in self.outputs]),
-        )
+        entries = {
+            "name": digest(self.name),
+            "system": {name: digest(self.system[name]) for name in sorted(self.system)},
+            "scoring": {
+                name: digest(self.scoring[name]) for name in sorted(self.scoring)
+            },
+            "outputs": digest({out.query_id: normalize(out) for out in self.outputs}),
+            "rows": digest([asdict(output) for output in self.outputs]),
+        }
+        return Manifest(**entries, seal=digest(entries))
 
 
 @dataclass(frozen=True)
@@ -615,6 +623,8 @@ def parse(bundle: dict[str, Any]) -> Run:
         stale.add("name")
     if (stored.outputs, stored.rows) != (current.outputs, current.rows):
         stale.add("outputs")
+    if not stale and stored.seal != current.seal:
+        stale.add("seal")
     if stale:
         raise RecordError(
             f"{run.name}: content does not match its manifest: {_names(stale)}"

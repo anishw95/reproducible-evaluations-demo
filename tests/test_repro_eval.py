@@ -373,7 +373,8 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(manifest.scoring["labels"], digest(LABELS))
         self.assertRegex(manifest.outputs, "^[0-9a-f]{64}$")
         self.assertRegex(manifest.rows, "^[0-9a-f]{64}$")
-        self.assertNotEqual(manifest.outputs, manifest.rows)
+        self.assertRegex(manifest.seal, "^[0-9a-f]{64}$")
+        self.assertEqual(len({manifest.outputs, manifest.rows, manifest.seal}), 3)
 
     def test_equal_runs_have_equal_manifests(self):
         self.assertEqual(tiny_run().manifest, tiny_run().manifest)
@@ -383,7 +384,8 @@ class ManifestTest(unittest.TestCase):
     ):
         first, second = tiny_run("a").manifest, tiny_run("b").manifest
         self.assertEqual((first.name, second.name), (digest("a"), digest("b")))
-        self.assertEqual(replace(second, name=digest("a")), first)
+        self.assertNotEqual(first.seal, second.seal)
+        self.assertEqual(replace(second, name=digest("a"), seal=first.seal), first)
         self.assertEqual(first.changed(second), set())
 
     def test_changing_one_artifact_changes_only_its_digest(self):
@@ -464,7 +466,8 @@ class BundleTest(unittest.TestCase):
             set(bundle), {"name", "system", "scoring", "outputs", "manifest"}
         )
         self.assertEqual(
-            set(bundle["manifest"]), {"name", "system", "scoring", "outputs", "rows"}
+            set(bundle["manifest"]),
+            {"name", "system", "scoring", "outputs", "rows", "seal"},
         )
         self.assertEqual(bundle["manifest"]["name"], digest(bundle["name"]))
 
@@ -704,14 +707,51 @@ class BundleTest(unittest.TestCase):
         with self.assertRaisesRegex(RecordError, "its manifest: 7$"):
             parse(bundle)
 
+    def test_an_edit_to_the_entries_of_the_manifest_needs_a_new_seal(self):
+        # Each edit changes the content and the manifest together, and every
+        # digest of an artifact stays valid. Only the seal no longer matches.
+        other = tiny_run(ranking="r2")
+
+        def remove(bundle):
+            del bundle["system"]["corpus"]
+            del bundle["manifest"]["system"]["corpus"]
+
+        def move(bundle):
+            bundle["scoring"]["corpus"] = bundle["system"].pop("corpus")
+            entry = bundle["manifest"]["system"].pop("corpus")
+            bundle["manifest"]["scoring"]["corpus"] = entry
+
+        def rename(bundle):
+            bundle["system"]["corpus2"] = bundle["system"].pop("corpus")
+            entry = bundle["manifest"]["system"].pop("corpus")
+            bundle["manifest"]["system"]["corpus2"] = entry
+
+        def transplant(bundle):
+            bundle["system"]["ranking"] = other.system["ranking"]
+            bundle["manifest"]["system"]["ranking"] = other.manifest.system["ranking"]
+
+        def reseal(bundle):
+            bundle["manifest"]["seal"] = "0" * 64
+
+        for change in (remove, move, rename, transplant, reseal):
+            with self.subTest(change=change.__name__):
+                save(self.run_, self.path)
+                self.edit(change)
+                with self.assertRaisesRegex(
+                    RecordError, "^tiny: .* its manifest: seal$"
+                ):
+                    load(self.path)
+
     def test_a_hash_shows_consistency_not_authorship(self):
-        # Someone who rewrites an artifact and its manifest entry passes load.
-        # The comparison with an untouched baseline still names the artifact.
+        # Someone who rewrites an artifact and every digest that covers it
+        # passes load. The comparison with an untouched baseline still names
+        # the artifact.
         def change(bundle):
+            manifest = bundle["manifest"]
             bundle["scoring"]["labels"]["q3"] = ["d9"]
-            bundle["manifest"]["scoring"]["labels"] = digest(
-                bundle["scoring"]["labels"]
-            )
+            manifest["scoring"]["labels"] = digest(bundle["scoring"]["labels"])
+            del manifest["seal"]
+            manifest["seal"] = digest(manifest)
 
         self.edit(change)
         rewritten = load(self.path)
