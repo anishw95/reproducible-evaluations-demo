@@ -73,9 +73,9 @@ def _is_text(value: Any) -> bool:
 class Attribute:
     """One attribute that a stage may record.
 
-    holds says what the value is. compared is False only for a value that a
-    rerun of the same system cannot repeat, and holds then says why. accepts
-    checks the shape of a value.
+    holds says what shape the value has and what it means. compared is False
+    only for a value that a rerun of the same system cannot repeat. In that
+    case, holds says why. accepts checks the shape of a value.
     """
 
     holds: str
@@ -89,15 +89,26 @@ class Attribute:
 # edit like a schema change.
 STAGES = (RETRIEVE, RANK, CUT)
 ATTRIBUTES = {
-    IDS: Attribute("Ids that the stage returned, best first.", True, _is_id_list),
-    SCORES: Attribute("The scores of those ids.", True, _is_number_list),
+    IDS: Attribute(
+        "A list of strings. The ids that the stage returned, best first.",
+        True,
+        _is_id_list,
+    ),
+    SCORES: Attribute(
+        "A list of numbers. The scores that the stage recorded.",
+        True,
+        _is_number_list,
+    ),
     ELAPSED_MS: Attribute(
-        "Time that the stage took, in milliseconds. No rerun repeats a clock reading.",
+        "A number. The time that the stage took, in milliseconds."
+        " No rerun repeats a clock reading.",
         False,
         _is_number,
     ),
     REQUEST_ID: Attribute(
-        "Id of the request. Every execution assigns a new one.", False, _is_text
+        "A string. The id of the request. Every execution assigns a new one.",
+        False,
+        _is_text,
     ),
 }
 
@@ -110,7 +121,7 @@ class Stage:
     from ATTRIBUTES to values. A value is what its Attribute accepts, or the
     marker that cap() leaves in place of a value over the size limit.
 
-    A Stage keeps the dict that it was given. Treat a Stage as read-only.
+    A Stage keeps the dict that you pass to it. Treat a Stage as read-only.
     """
 
     name: str
@@ -123,8 +134,15 @@ class Stage:
                 f"stage {self.name!r} is not in the trace contract."
                 f" STAGES has: {', '.join(STAGES)}"
             )
-        if self.status not in STATUSES or type(self.attributes) is not dict:
-            raise RecordError(f"malformed stage: {self!r}")
+        if self.status not in STATUSES:
+            raise RecordError(
+                f"{self.name}: status must be one of {', '.join(STATUSES)},"
+                f" not {self.status!r}"
+            )
+        if type(self.attributes) is not dict:
+            raise RecordError(
+                f"{self.name}: attributes must be a dict, not {self.attributes!r}"
+            )
         if unknown := {str(name) for name in self.attributes if name not in ATTRIBUTES}:
             raise RecordError(
                 f"{self.name}: attribute is not in the trace contract: {_names(unknown)}."
@@ -136,9 +154,10 @@ class Stage:
             if not (_is_marker(value) or ATTRIBUTES[name].accepts(value))
         }
         if wrong:
+            name = min(wrong)
             raise RecordError(
-                f"{self.name}: value does not fit its attribute in the trace"
-                f" contract: {_names(wrong)}"
+                f"{self.name}: the value of {name} does not fit the trace contract."
+                f" {name} holds: {ATTRIBUTES[name].holds}"
             )
 
 
@@ -162,18 +181,27 @@ class Output:
     trace: tuple[Stage, ...] = ()
 
     def __post_init__(self) -> None:
-        if (
-            type(self.query_id) is not str
-            or self.status not in STATUSES
-            or type(self.results) is not tuple
-            or any(type(result) is not str for result in self.results)
-            or (self.status == TIMEOUT and self.results)
-            or type(self.trace) is not tuple
-            or any(type(stage) is not Stage for stage in self.trace)
-        ):
-            raise RecordError(f"malformed output: {self!r}")
+        if problem := self._shape_problem():
+            raise RecordError(f"malformed output: {problem}: {self!r}")
         if self.trace and (problem := self._trace_problem()):
             raise RecordError(f"{self.query_id}: {problem}")
+
+    def _shape_problem(self) -> str | None:
+        if type(self.query_id) is not str:
+            return "query_id must be a string"
+        if self.status not in STATUSES:
+            return f"status must be one of {', '.join(STATUSES)}"
+        if type(self.results) is not tuple or any(
+            type(result) is not str for result in self.results
+        ):
+            return "results must be a tuple of strings"
+        if self.status == TIMEOUT and self.results:
+            return "a query that timed out has no results"
+        if type(self.trace) is not tuple or any(
+            type(stage) is not Stage for stage in self.trace
+        ):
+            return "trace must be a tuple of Stage"
+        return None
 
     def _trace_problem(self) -> str | None:
         names = tuple(stage.name for stage in self.trace)
@@ -196,11 +224,12 @@ class Output:
 @dataclass(frozen=True)
 class Manifest:
     """The name of a run, one digest per artifact, grouped as the run groups
-    them, and two digests for the outputs.
+    them, and two digests of the output rows.
 
-    outputs covers what a rerun must reproduce, which is the normalized form
-    that normalize() returns. rows covers the outputs as stored, with every
-    attribute, so load() notices an edit to any attribute.
+    outputs covers the rows as compared, which is the normalized form that
+    normalize() returns. A rerun must reproduce that form. rows covers the
+    rows as stored, with every attribute, so load() notices an edit to any
+    attribute.
     """
 
     name: str
@@ -583,7 +612,10 @@ def _parse_row(row: Any) -> Output:
     fields = dict(_expect(dict, row))
     results = tuple(_expect(list, fields.pop("results")))
     stages = _expect(list, fields.pop("trace"))
-    trace = tuple(Stage(**_expect(dict, stage)) for stage in stages)
+    try:
+        trace = tuple(Stage(**_expect(dict, stage)) for stage in stages)
+    except RecordError as error:
+        raise RecordError(f"{fields.get('query_id')}: {error}") from error
     return Output(results=results, trace=trace, **fields)
 
 
@@ -594,7 +626,7 @@ def _expect(kind: type, value: Any) -> Any:
 
 
 def _is_marker(value: Any) -> bool:
-    """Recognize the marker that cap() leaves in place of a value."""
+    """Say whether a value is a marker that cap() wrote in place of a value."""
     return (
         type(value) is dict
         and value.keys() == {"truncated", "size_bytes", "max_bytes", "sha256"}

@@ -177,12 +177,12 @@ A stage can record these attributes:
 
 | Attribute | Holds | Compared |
 | :---- | :---- | :---- |
-| `ids` | Ids that the stage returned, best first. | Yes |
-| `scores` | The scores of those ids. | Yes |
-| `elapsed_ms` | Time that the stage took, in milliseconds. No rerun repeats a clock reading. | No |
-| `request_id` | Id of the request. Every execution assigns a new one. | No |
+| `ids` | A list of strings. The ids that the stage returned, best first. | Yes |
+| `scores` | A list of numbers. The scores that the stage recorded. | Yes |
+| `elapsed_ms` | A number. The time that the stage took, in milliseconds. No rerun repeats a clock reading. | No |
+| `request_id` | A string. The id of the request. Every execution assigns a new one. | No |
 
-A rerun of the same system must repeat every compared attribute. Keep the set of attributes that are not compared small, because a comparison cannot detect a change in an attribute that it leaves out. `tests/test_repro_eval.py` fails if that set changes, and `tests/test_evaluation_runs.py` fails if this table differs from the code.
+A rerun of the same system must repeat every compared attribute. Keep the set of attributes that are not compared small, because a comparison cannot detect a change in an attribute that it leaves out. `tests/test_repro_eval.py` fails if that set changes, and `tests/test_evaluation_runs.py` fails if this table differs from the code. When a value has the wrong shape, the error quotes the **Holds** text of its attribute.
 
 ### Adapt the contract to your pipeline
 
@@ -202,7 +202,7 @@ ATTRIBUTES = {
 
 Keep `IDS` in the contract. The module reads it to check the results of a query and to count the id overlap. `tests/test_evaluation_runs.py` applies this edit to the module and compares two runs of the new stages.
 
-Then record each trace by these rules. `Output` checks them and names the query that breaks one:
+Then record each trace by these rules. `Stage` checks the names and the values of one stage, and its error names the stage. `Output` checks the rest, and its error names the query. An error from `load` names the query in both cases:
 
 1. Write one `Stage` for each stage that ran, in the order of `STAGES`, from the first stage on.
 2. Give every stage the status `OK`, except a last stage that failed. The last stage has the status of the output.

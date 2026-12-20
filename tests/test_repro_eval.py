@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -147,16 +147,22 @@ class DigestTest(unittest.TestCase):
 
 
 class OutputChecksTest(unittest.TestCase):
-    def test_a_malformed_output_is_refused(self):
-        for arguments in (
-            (1, OK, ("d1",)),
-            ("q1", "skipped", ("d1",)),
-            ("q1", OK, ["d1"]),
-            ("q1", OK, "d1"),
-            ("q1", OK, (1,)),
-            ("q1", TIMEOUT, ("d1",)),
+    def test_a_malformed_output_is_refused_with_the_rule_that_it_breaks(self):
+        stage = Stage(RETRIEVE, OK, {})
+        for arguments, rule in (
+            ((1, OK, ("d1",)), "query_id must be a string"),
+            (("q1", "skipped", ("d1",)), "status must be one of ok, timeout"),
+            (("q1", OK, ["d1"]), "results must be a tuple of strings"),
+            (("q1", OK, "d1"), "results must be a tuple of strings"),
+            (("q1", OK, (1,)), "results must be a tuple of strings"),
+            (("q1", TIMEOUT, ("d1",)), "a query that timed out has no results"),
+            (("q1", OK, ("d1",), [stage]), "trace must be a tuple of Stage"),
+            (("q1", OK, ("d1",), ("retrieve",)), "trace must be a tuple of Stage"),
         ):
-            with self.subTest(arguments=arguments), self.assertRaises(RecordError):
+            with (
+                self.subTest(arguments=arguments),
+                self.assertRaisesRegex(RecordError, f"^malformed output: {rule}: "),
+            ):
                 Output(*arguments)
 
     def test_a_completed_query_may_return_nothing(self):
@@ -544,6 +550,7 @@ class BundleTest(unittest.TestCase):
                 trace=[{"name": "retrieve", "status": "ok", "attributes": {}, "x": 1}]
             ),
             lambda b: b.update(outputs="q1"),
+            lambda b: b.update(outputs={}),
             lambda b: b.update(manifest=["system"]),
             lambda b: b["manifest"].update(extra="field"),
             lambda b: b["manifest"].pop("rows"),
@@ -578,6 +585,14 @@ class BundleTest(unittest.TestCase):
         bundle["scoring"]["labels"]["q3"] = ["d9"]
         with self.assertRaisesRegex(RecordError, "labels"):
             parse(bundle)
+
+    def test_a_stage_that_breaks_the_contract_in_a_bundle_is_refused_by_query(self):
+        stage = {"name": "retrieve", "status": "ok", "attributes": {"scores": ["0.9"]}}
+        bundle = self.edit(lambda b: b["outputs"][1].update(trace=[stage]))
+        query = bundle["outputs"][1]["query_id"]
+        problem = f"^{query}: retrieve: the value of scores does not fit"
+        with self.assertRaisesRegex(RecordError, problem):
+            load(self.path)
 
     def test_a_hash_shows_consistency_not_authorship(self):
         # Someone who rewrites an artifact and its manifest entry passes load.
@@ -866,6 +881,16 @@ class TraceContractTest(unittest.TestCase):
             with self.subTest(arguments=arguments), self.assertRaises(RecordError):
                 Stage(*arguments)
 
+    def test_a_malformed_stage_is_refused_with_the_rule_that_it_breaks(self):
+        with self.assertRaisesRegex(
+            RecordError, "^retrieve: status must be one of ok, timeout, not 'skipped'$"
+        ):
+            Stage(RETRIEVE, "skipped", {})
+        with self.assertRaisesRegex(
+            RecordError, "^retrieve: attributes must be a dict, not \\['ids'\\]$"
+        ):
+            Stage(RETRIEVE, OK, [IDS])
+
     def test_a_stage_outside_the_contract_is_refused_with_the_stages_it_has(self):
         with self.assertRaisesRegex(
             RecordError, "^stage 'rerank' is .* STAGES has: retrieve, rank, cut$"
@@ -886,14 +911,27 @@ class TraceContractTest(unittest.TestCase):
             ELAPSED_MS: ("5", True, None, [5], float("nan")),
             REQUEST_ID: (7, None, ["run-a"]),
         }
+        shapes = {
+            IDS: "A list of strings.",
+            SCORES: "A list of numbers.",
+            ELAPSED_MS: "A number.",
+            REQUEST_ID: "A string.",
+        }
         for name, values in wrong.items():
             for value in values:
-                problem = f"^rank: .*: {name}$"
+                problem = (
+                    f"^rank: the value of {name} does not fit the trace contract\\."
+                    f" {name} holds: {shapes[name]} "
+                )
                 with (
                     self.subTest(name=name, value=value),
                     self.assertRaisesRegex(RecordError, problem),
                 ):
                     Stage(RANK, OK, {name: value})
+
+    def test_an_error_for_two_wrong_values_names_the_first_in_sorted_order(self):
+        with self.assertRaisesRegex(RecordError, "^rank: the value of ids does not"):
+            Stage(RANK, OK, {SCORES: "high", IDS: "d1", REQUEST_ID: 7})
 
 
 class TraceChecksTest(unittest.TestCase):
@@ -1400,8 +1438,8 @@ class CapTest(unittest.TestCase):
             {"size_bytes": 256},
             {"size_bytes": "401"},
             {"size_bytes": True},
-            {"size_bytes": True, "max_bytes": 0},
-            {"size_bytes": 5, "max_bytes": False},
+            {"max_bytes": False},
+            {"max_bytes": True},
             {"max_bytes": -1},
             {"max_bytes": 1.5},
             {"sha256": "abc"},
@@ -1448,7 +1486,7 @@ class ModuleBoundaryTest(unittest.TestCase):
             "Attribute": (ATTRIBUTES[SCORES], "compared", False),
         }
         for name, (record, field, value) in records.items():
-            with self.subTest(record=name), self.assertRaises(FrozenInstanceError):
+            with self.subTest(record=name), self.assertRaises(AttributeError):
                 setattr(record, field, value)
 
     def test_module_imports_only_the_standard_library(self):
