@@ -152,19 +152,18 @@ class Stage:
                 f"{self.name}: attribute is not in the trace contract: {_names(unknown)}."
                 f" ATTRIBUTES has: {', '.join(ATTRIBUTES)}"
             )
-        wrong = _not_json(self.attributes)
-        wrong |= {
-            name
-            for name, value in self.attributes.items()
-            if name not in wrong
-            and not (_is_marker(value) or ATTRIBUTES[name].accepts(value))
-        }
-        if wrong:
-            name = min(wrong)
-            raise RecordError(
-                f"{self.name}: the value of {name} does not fit the trace contract."
-                f" {name} holds: {ATTRIBUTES[name].holds}"
-            )
+        unwritable = _not_json(self.attributes)
+        for name, value in self.attributes.items():
+            entry = ATTRIBUTES[name]
+            if name in unwritable and entry.accepts(value):
+                raise RecordError(
+                    f"{self.name}: the value of {name} is not plain JSON data"
+                )
+            if name in unwritable or not (_is_marker(value) or entry.accepts(value)):
+                raise RecordError(
+                    f"{self.name}: the value of {name} does not fit the trace"
+                    f" contract. {name} holds: {entry.holds}"
+                )
 
 
 @dataclass(frozen=True)

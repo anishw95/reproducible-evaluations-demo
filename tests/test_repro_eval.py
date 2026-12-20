@@ -1046,8 +1046,8 @@ class TraceContractTest(unittest.TestCase):
     def test_a_value_of_the_wrong_shape_is_refused_by_name(self):
         wrong = {
             IDS: ("d1", [1], ("d1",), None, {"d1": 1}),
-            SCORES: (0.9, ["0.9"], [True], [float("nan")], [float("inf")]),
-            ELAPSED_MS: ("5", True, None, [5], float("nan")),
+            SCORES: (0.9, ["0.9"], [True]),
+            ELAPSED_MS: ("5", True, None, [5]),
             REQUEST_ID: (7, None, ["run-a"]),
         }
         shapes = {
@@ -1068,7 +1068,27 @@ class TraceContractTest(unittest.TestCase):
                 ):
                     Stage(RANK, OK, {name: value})
 
-    def test_a_value_that_json_cannot_write_is_refused_like_any_malformed_value(self):
+    def test_a_value_that_json_cannot_write_is_refused_as_not_plain_json(self):
+        # Each value has the shape that its attribute holds. JSON cannot write
+        # it, or reads it back as another value.
+        unwritable = {
+            SCORES: ([0.9, float("nan")], [float("inf")]),
+            ELAPSED_MS: (float("nan"), float("-inf")),
+            IDS: (["\ud800\udc00"],),
+            REQUEST_ID: ("\ud800\udc00",),
+        }
+        for name, values in unwritable.items():
+            for value in values:
+                with (
+                    self.subTest(name=name, value=ascii(value)),
+                    self.assertRaisesRegex(
+                        RecordError,
+                        f"^rank: the value of {name} is not plain JSON data$",
+                    ),
+                ):
+                    Stage(RANK, OK, {name: value})
+
+    def test_a_number_that_python_cannot_write_raises_a_record_error(self):
         # Python refuses to write a number of more than 4,300 digits, and it
         # raises a plain ValueError. Stage raises a RecordError in its place.
         if not getattr(sys, "get_int_max_str_digits", lambda: 0)():
@@ -1082,13 +1102,15 @@ class TraceContractTest(unittest.TestCase):
         for attributes in ({IDS: marker}, {ELAPSED_MS: 10**5000}):
             with (
                 self.subTest(attributes=list(attributes)),
-                self.assertRaisesRegex(RecordError, "does not fit the trace contract"),
+                self.assertRaisesRegex(RecordError, "^retrieve: the value of "),
             ):
                 Stage(RETRIEVE, OK, attributes)
 
-    def test_an_error_for_two_wrong_values_names_the_first_in_sorted_order(self):
-        with self.assertRaisesRegex(RecordError, "^rank: the value of ids does not"):
+    def test_an_error_for_two_wrong_values_names_the_first_that_the_stage_gives(self):
+        with self.assertRaisesRegex(RecordError, "^rank: the value of scores does not"):
             Stage(RANK, OK, {SCORES: "high", IDS: "d1", REQUEST_ID: 7})
+        with self.assertRaisesRegex(RecordError, "^rank: the value of ids does not"):
+            Stage(RANK, OK, {IDS: "d1", SCORES: "high", REQUEST_ID: 7})
 
 
 class TraceChecksTest(unittest.TestCase):
