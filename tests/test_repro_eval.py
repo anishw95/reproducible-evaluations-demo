@@ -25,6 +25,7 @@ from repro_eval import (  # noqa: E402
     CUT,
     ELAPSED_MS,
     IDS,
+    MAX_DEPTH,
     OK,
     RANK,
     REQUEST_ID,
@@ -283,29 +284,57 @@ class RunChecksTest(unittest.TestCase):
         for value in ({"rev": [1, 1.0, True, None, "r1"]}, {"rev": {}, "ids": []}):
             self.assertEqual(tiny_run(index=value).system["index"], value)
 
-    def test_an_artifact_that_is_nested_too_deeply_raises_only_a_record_error(self):
-        def nested(depth):
-            value = []
+    def test_an_artifact_may_nest_lists_and_dicts_up_to_a_fixed_depth(self):
+        def nested(depth, wrap):
+            value = 0
             for _ in range(depth):
-                value = [value]
+                value = wrap(value)
             return value
+
+        def called_from(frames, call):
+            return call() if frames == 0 else called_from(frames - 1, call)
 
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         path = Path(directory.name) / "deep.json"
-        with self.assertRaisesRegex(RecordError, "not plain JSON data: index"):
-            tiny_run(index=nested(100_000))
-        # At this depth, some Python versions can build the run and cannot
-        # save it. Others can save it and load it.
-        for depth in (300, 600, 900):
-            with self.subTest(depth=depth):
-                try:
-                    run = tiny_run(index=nested(depth))
-                    save(run, path)
-                    loaded = load(path)
-                except RecordError:
-                    continue
-                self.assertEqual(loaded, run)
+        self.assertEqual(MAX_DEPTH, 64)
+        for wrap in (lambda value: [value], lambda value: {"k": value}):
+            with self.subTest(kind=type(wrap(0)).__name__):
+                run = tiny_run(index=nested(MAX_DEPTH, wrap))
+                save(run, path)
+                self.assertEqual(load(path), run)
+                # The rule does not depend on how deep the caller already is.
+                self.assertEqual(called_from(200, lambda: load(path)), run)
+                for depth in (MAX_DEPTH + 1, 500, 100_000):
+                    with self.assertRaisesRegex(
+                        RecordError,
+                        "^tiny: artifact nests .* more than 64 deep: index$",
+                    ):
+                        tiny_run(index=nested(depth, wrap))
+
+    def test_the_depth_of_an_artifact_is_the_depth_of_its_deepest_part(self):
+        def nested(depth):
+            value = 0
+            for level in range(depth):
+                value = [value] if level % 2 else {"k": value}
+            return value
+
+        itself = []
+        itself.append(itself)
+        too_deep = {
+            "a branch that is not the first": [0, {"a": 1, "b": nested(MAX_DEPTH)}],
+            "a list that contains itself": itself,
+        }
+        tiny_run(index=[0, {"a": 1, "b": nested(MAX_DEPTH - 2)}])
+        for case, value in too_deep.items():
+            with (
+                self.subTest(case=case),
+                self.assertRaisesRegex(RecordError, "more than 64 deep: index$"),
+            ):
+                tiny_run(index=value)
+        scoring = {**tiny_run().scoring, "judge": nested(MAX_DEPTH + 1)}
+        with self.assertRaisesRegex(RecordError, "more than 64 deep: judge$"):
+            Run("tiny", tiny_run().system, scoring, OUTPUTS)
 
     def test_a_scoring_artifact_that_json_would_change_is_refused(self):
         scoring = {**tiny_run().scoring, "judge": {1, 2}}
@@ -552,6 +581,43 @@ class BundleTest(unittest.TestCase):
                 self.assertRaisesRegex(RecordError, "not a run bundle"),
             ):
                 parse(bundle)
+
+    def test_a_bundle_that_nests_deeper_than_any_run_is_refused(self):
+        # An error message shows the value that it refuses. On Python 3.10
+        # and 3.11, the repr of a value that nests about 990 deep raises a
+        # RecursionError. load() refuses such a bundle before any message
+        # shows the value.
+        def nested(depth):
+            value = "q1"
+            for _ in range(depth):
+                value = [value]
+            return value
+
+        changes = {
+            "query id": lambda b, deep: b["outputs"][0].update(query_id=deep),
+            "status": lambda b, deep: b["outputs"][0].update(status=deep),
+            "result": lambda b, deep: b["outputs"][0].update(results=[deep]),
+            "stage name": lambda b, deep: b["outputs"][0].update(
+                trace=[{"name": deep}]
+            ),
+            "manifest": lambda b, deep: b["manifest"].update(rows=deep),
+            "run name": lambda b, deep: b.update(name=deep),
+        }
+        for part, change in changes.items():
+            for depth in (1, MAX_DEPTH, 500):
+                with self.subTest(part=part, depth=depth):
+                    bundle = json.loads(self.path.read_text())
+                    change(bundle, nested(depth))
+                    self.path.write_text(json.dumps(bundle))
+                    with self.assertRaises(RecordError) as refused:
+                        load(self.path)
+                    if depth == 500:
+                        self.assertEqual(
+                            str(refused.exception),
+                            "not a run bundle: it nests lists or objects more than"
+                            " 66 deep",
+                        )
+                    save(self.run_, self.path)
 
     def test_a_removed_manifest_entry_is_refused(self):
         self.edit(lambda b: b["manifest"]["system"].pop("corpus"))

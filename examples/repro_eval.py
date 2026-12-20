@@ -30,6 +30,11 @@ OK = "ok"
 TIMEOUT = "timeout"
 STATUSES = (OK, TIMEOUT)
 
+# Python limits how deep a call can recurse, and the limit that a nested value
+# hits depends on the version and on the caller. This fixed depth is far below
+# every such limit, so one rule holds for Run, save(), and load().
+MAX_DEPTH = 64
+
 RETRIEVE = "retrieve"
 RANK = "rank"
 CUT = "cut"
@@ -271,7 +276,8 @@ class Run:
              a list of relevant ids, and "evaluator" is {"metric": "hit", "k": 1}
     outputs  one Output per labeled query, so a failed query still has a row
 
-    Every artifact is plain JSON data, so a run reads back equal to what was saved.
+    Every artifact is plain JSON data that nests lists and dicts at most
+    MAX_DEPTH deep, so a run reads back equal to what was saved.
     """
 
     name: str
@@ -294,6 +300,12 @@ class Run:
             type(output) is not Output for output in self.outputs
         ):
             raise fail("outputs must be a tuple of Output")
+        artifacts = {**self.system, **self.scoring}
+        if deep := {name for name in artifacts if _too_deep(artifacts[name])}:
+            raise fail(
+                f"artifact nests lists or dicts more than {MAX_DEPTH} deep:"
+                f" {_names(deep)}"
+            )
         if wrong := _not_json(self.system) | _not_json(self.scoring):
             raise fail(f"artifact is not plain JSON data: {_names(wrong)}")
         if both := self.system.keys() & self.scoring.keys():
@@ -587,12 +599,8 @@ def cap(run: Run, max_bytes: int) -> Run:
 
 def save(run: Run, path: str | Path) -> None:
     """Write a run and its manifest as one JSON bundle."""
-    try:
-        bundle = {**asdict(run), "manifest": asdict(run.manifest)}
-        text = json.dumps(bundle, indent=2, sort_keys=True)
-    except RecursionError as error:
-        raise RecordError(f"{run.name}: an artifact is nested too deeply") from error
-    Path(path).write_text(text + "\n")
+    bundle = {**asdict(run), "manifest": asdict(run.manifest)}
+    Path(path).write_text(json.dumps(bundle, indent=2, sort_keys=True) + "\n")
 
 
 def load(path: str | Path) -> Run:
@@ -610,6 +618,13 @@ def parse(bundle: dict[str, Any]) -> Run:
     parse() refuses a bundle with a field that this module does not write,
     and a bundle without a field that this module writes.
     """
+    # An artifact sits two levels inside a bundle. No other part of a bundle
+    # that save() writes nests deeper than an artifact can.
+    if _too_deep(bundle, MAX_DEPTH + 2):
+        raise RecordError(
+            f"not a run bundle: it nests lists or objects more than"
+            f" {MAX_DEPTH + 2} deep"
+        )
     try:
         fields = dict(_expect(dict, bundle))
         stored = Manifest(**fields.pop("manifest"))
@@ -691,6 +706,25 @@ def _not_json(artifacts: dict[Any, Any]) -> set[str]:
     return {
         str(name) for name, value in artifacts.items() if not unchanged(name, value)
     }
+
+
+def _too_deep(value: Any, limit: int = MAX_DEPTH) -> bool:
+    """Say whether a value nests lists and dicts more than limit deep.
+
+    The loop does not recurse, and it stops at the limit. A list that
+    contains itself therefore also ends the loop.
+    """
+    level = [value]
+    for _ in range(limit + 1):
+        level = [
+            item
+            for outer in level
+            if type(outer) in (dict, list)
+            for item in (outer.values() if type(outer) is dict else outer)
+        ]
+        if not level:
+            return False
+    return True
 
 
 def _same(read: Any, written: Any) -> bool:
