@@ -62,9 +62,10 @@ class Output:
 
 @dataclass(frozen=True)
 class Manifest:
-    """One digest per artifact, grouped as the run groups them, and one for
-    the outputs."""
+    """The name of a run, one digest per artifact, grouped as the run groups
+    them, and one digest for the outputs."""
 
+    name: str
     system: dict[str, str]
     scoring: dict[str, str]
     outputs: str
@@ -102,8 +103,14 @@ class Run:
         def fail(problem: str) -> RecordError:
             return RecordError(f"{self.name}: {problem}")
 
+        if type(self.name) is not str:
+            raise RecordError(f"the name of a run must be a string: {self.name!r}")
         if type(self.system) is not dict or type(self.scoring) is not dict:
             raise fail("system and scoring must each be a dict of artifacts")
+        if type(self.outputs) is not tuple or any(
+            type(output) is not Output for output in self.outputs
+        ):
+            raise fail("outputs must be a tuple of Output")
         if wrong := _not_json(self.system) | _not_json(self.scoring):
             raise fail(f"artifact is not plain JSON data: {_names(wrong)}")
         if both := self.system.keys() & self.scoring.keys():
@@ -114,7 +121,12 @@ class Run:
             metric, cutoff = evaluator["metric"], evaluator["k"]
         except (KeyError, TypeError):
             raise fail('scoring needs "labels" and "evaluator"') from None
-        if metric != "hit" or type(cutoff) is not int or cutoff < 1:
+        if (
+            evaluator.keys() != {"metric", "k"}
+            or metric != "hit"
+            or type(cutoff) is not int
+            or cutoff < 1
+        ):
             raise fail(f"unknown evaluator {evaluator!r}; expected hit with k >= 1")
         if not labels or type(labels) is not dict:
             raise fail("labels must map at least one query id to its relevant ids")
@@ -129,6 +141,7 @@ class Run:
     def manifest(self) -> Manifest:
         """Hash the current content. The manifest is derived, never stored."""
         return Manifest(
+            name=self.name,
             system={name: digest(self.system[name]) for name in sorted(self.system)},
             scoring={name: digest(self.scoring[name]) for name in sorted(self.scoring)},
             outputs=digest([asdict(output) for output in self.outputs]),
@@ -168,9 +181,11 @@ def compare(baseline: Run, candidate: Run, declared: Iterable[str]) -> Verdict:
     changes only scoring artifacts and a rerun changes nothing, so both must
     keep the outputs identical.
     """
-    if isinstance(declared, str):
+    if isinstance(declared, (str, bytes)):
         raise TypeError("declared must be a list of artifact names, not a string")
     declared = frozenset(declared)
+    if not all(type(name) is str for name in declared):
+        raise TypeError("declared must be a list of artifact names")
     before, after = baseline.manifest, candidate.manifest
     system = before.system.keys() | after.system.keys()
     scoring = before.scoring.keys() | after.scoring.keys()
@@ -242,32 +257,49 @@ def save(run: Run, path: str | Path) -> None:
 
 def load(path: str | Path) -> Run:
     """Read a bundle. Refuse it if any content no longer matches its manifest."""
-    return parse(json.loads(Path(path).read_text()))
+    try:
+        bundle = json.loads(Path(path).read_text())
+    except ValueError as error:
+        raise RecordError(f"not a run bundle: {error!r}") from error
+    return parse(bundle)
 
 
 def parse(bundle: dict[str, Any]) -> Run:
-    """Turn bundle JSON into a Run, checking its content against its manifest."""
+    """Turn bundle JSON into a Run, and check its content against its manifest.
+
+    parse() refuses a bundle with a field that this module does not write,
+    and a bundle without a field that this module writes.
+    """
     try:
-        run = Run(
-            name=bundle["name"],
-            system=bundle["system"],
-            scoring=bundle["scoring"],
-            outputs=tuple(
-                Output(row["query_id"], row["status"], tuple(row["results"]))
-                for row in bundle["outputs"]
-            ),
-        )
-        stored = Manifest(**bundle["manifest"])
-        stale = stored.changed(run.manifest)
+        fields = dict(_expect(dict, bundle))
+        stored = Manifest(**fields.pop("manifest"))
+        rows = _expect(list, fields.pop("outputs"))
+        run = Run(outputs=tuple(_parse_row(row) for row in rows), **fields)
+        current = run.manifest
+        stale = stored.changed(current)
     except (AttributeError, KeyError, TypeError) as error:
         raise RecordError(f"not a run bundle: {error!r}") from error
-    if stored.outputs != run.manifest.outputs:
+    if stored.name != current.name:
+        stale.add("name")
+    if stored.outputs != current.outputs:
         stale.add("outputs")
     if stale:
         raise RecordError(
             f"{run.name}: content does not match its manifest: {_names(stale)}"
         )
     return run
+
+
+def _parse_row(row: Any) -> Output:
+    fields = dict(_expect(dict, row))
+    results = tuple(_expect(list, fields.pop("results")))
+    return Output(results=results, **fields)
+
+
+def _expect(kind: type, value: Any) -> Any:
+    if type(value) is not kind:
+        raise TypeError(f"expected a JSON {kind.__name__}, not {type(value).__name__}")
+    return value
 
 
 def _not_json(artifacts: dict[Any, Any]) -> set[str]:

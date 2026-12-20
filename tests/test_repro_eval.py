@@ -128,6 +128,7 @@ class RunChecksTest(unittest.TestCase):
             {"metric": "hit", "k": "1"},
             {"metric": "hit", "k": 1.0},
             {"metric": "hit", "k": True},
+            {"metric": "hit", "k": 1, "mode": "ndcg"},
         ):
             scoring = {"labels": LABELS, "evaluator": evaluator}
             with self.subTest(evaluator=evaluator), self.assertRaises(RecordError):
@@ -194,6 +195,23 @@ class RunChecksTest(unittest.TestCase):
         with self.assertRaisesRegex(RecordError, "^nightly: "):
             tiny_run(name="nightly", outputs=OUTPUTS[:2])
 
+    def test_outputs_are_a_tuple_of_output(self):
+        # A generator would be empty after the checks read it once.
+        for outputs in (list(OUTPUTS), (output for output in OUTPUTS), OUTPUTS[0]):
+            with (
+                self.subTest(outputs=type(outputs).__name__),
+                self.assertRaisesRegex(RecordError, "tuple of Output"),
+            ):
+                Run("bad", tiny_run().system, tiny_run().scoring, outputs)
+        rows = tuple({"query_id": o.query_id, "results": o.results} for o in OUTPUTS)
+        with self.assertRaisesRegex(RecordError, "tuple of Output"):
+            Run("bad", tiny_run().system, tiny_run().scoring, rows)
+
+    def test_the_name_of_a_run_is_a_string(self):
+        for name in (None, 7, ("a", "b"), {"a"}, ["a"]):
+            with self.subTest(name=name), self.assertRaises(RecordError):
+                tiny_run(name=name)
+
 
 class ManifestTest(unittest.TestCase):
     def test_manifest_has_one_digest_per_artifact_and_one_for_outputs(self):
@@ -207,8 +225,11 @@ class ManifestTest(unittest.TestCase):
     def test_equal_runs_have_equal_manifests(self):
         self.assertEqual(tiny_run().manifest, tiny_run().manifest)
 
-    def test_the_run_name_is_not_part_of_the_manifest(self):
-        self.assertEqual(tiny_run("a").manifest, tiny_run("b").manifest)
+    def test_a_manifest_names_its_run_and_the_name_changes_no_digest(self):
+        first, second = tiny_run("a").manifest, tiny_run("b").manifest
+        self.assertEqual((first.name, second.name), ("a", "b"))
+        self.assertEqual(replace(second, name="a"), first)
+        self.assertEqual(first.changed(second), set())
 
     def test_changing_one_artifact_changes_only_its_digest(self):
         base = tiny_run().manifest
@@ -287,7 +308,10 @@ class BundleTest(unittest.TestCase):
         self.assertEqual(
             set(bundle), {"name", "system", "scoring", "outputs", "manifest"}
         )
-        self.assertEqual(set(bundle["manifest"]), {"system", "scoring", "outputs"})
+        self.assertEqual(
+            set(bundle["manifest"]), {"name", "system", "scoring", "outputs"}
+        )
+        self.assertEqual(bundle["manifest"]["name"], bundle["name"])
 
     def test_an_edit_to_any_artifact_is_refused_by_name(self):
         edits = {
@@ -316,6 +340,52 @@ class BundleTest(unittest.TestCase):
         save(self.run_, self.path)
         self.edit(lambda b: b["manifest"].update(outputs=digest([])))
         self.assert_refused("outputs")
+
+    def test_an_edited_name_is_refused(self):
+        self.edit(lambda b: b.update(name="other"))
+        self.assert_refused("name")
+        save(self.run_, self.path)
+        self.edit(lambda b: b["manifest"].update(name="other"))
+        self.assert_refused("name")
+
+    def test_a_field_that_the_module_does_not_write_is_refused(self):
+        for change in (
+            lambda b: b.update(reviewed_by="nobody"),
+            lambda b: b["outputs"][0].update(note="edited"),
+            lambda b: b["manifest"].update(note="edited"),
+        ):
+            with self.subTest(change=change):
+                save(self.run_, self.path)
+                self.edit(change)
+                with self.assertRaisesRegex(RecordError, "not a run bundle"):
+                    load(self.path)
+
+    def test_a_list_that_became_an_object_is_refused(self):
+        # tuple() of an object gives its keys, so {"d1": 0, ...} would pass
+        # for the results ["d1", ...] if the type were not checked.
+        for change in (
+            lambda b: b["outputs"][0].update(results=dict.fromkeys(OUTPUTS[0].results)),
+            lambda b: b.update(outputs={"q1": b["outputs"][0]}),
+            lambda b: b["outputs"].__setitem__(0, list(b["outputs"][0])),
+        ):
+            with self.subTest(change=change):
+                save(self.run_, self.path)
+                self.edit(change)
+                with self.assertRaisesRegex(RecordError, "not a run bundle"):
+                    load(self.path)
+
+    def test_a_file_that_is_not_json_is_refused(self):
+        for content in (self.path.read_bytes()[:100], b"", b"\xff\xfe"):
+            with self.subTest(content=content[:20]):
+                self.path.write_bytes(content)
+                with self.assertRaisesRegex(RecordError, "not a run bundle"):
+                    load(self.path)
+        for bundle in ([], "run", None, 7):
+            with (
+                self.subTest(bundle=bundle),
+                self.assertRaisesRegex(RecordError, "not a run bundle"),
+            ):
+                parse(bundle)
 
     def test_a_removed_manifest_entry_is_refused(self):
         self.edit(lambda b: b["manifest"]["system"].pop("corpus"))
@@ -445,8 +515,12 @@ class CompareTest(unittest.TestCase):
             compare(self.base, self.reranked, ["rankng"])
 
     def test_declared_names_must_be_a_list_not_one_string(self):
-        with self.assertRaises(TypeError):
-            compare(self.base, self.reranked, "ranking")
+        for declared in ("ranking", b"ranking", [1], [("ranking",)], [None]):
+            with (
+                self.subTest(declared=declared),
+                self.assertRaisesRegex(TypeError, "list of artifact names"),
+            ):
+                compare(self.base, self.reranked, declared)
 
     def test_a_declared_change_that_did_not_happen_is_still_comparable(self):
         verdict = compare(self.base, tiny_run("again"), ["ranking"])
@@ -542,6 +616,14 @@ class CompareTest(unittest.TestCase):
         verdict = compare(self.base, other, ["ranking", "evaluator"])
         self.assertEqual(verdict.declared, ("evaluator", "ranking"))
         self.assertEqual(verdict.changed, ("evaluator", "labels", "ranking"))
+        # Eight names, so that an unsorted set is not in order by chance.
+        names = [f"s{n}" for n in range(8)]
+        before = tiny_run(**dict.fromkeys(names, 1))
+        after = tiny_run(**dict.fromkeys(names, 2))
+        verdict = compare(before, after, reversed(names[:4]))
+        self.assertEqual(verdict.declared, tuple(names[:4]))
+        self.assertEqual(verdict.changed, tuple(names))
+        self.assertEqual(verdict.undeclared, tuple(names[4:]))
 
 
 class SummarizeTest(unittest.TestCase):
