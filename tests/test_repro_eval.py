@@ -638,6 +638,12 @@ class CompareTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "rankng"):
             compare(self.base, self.reranked, ["rankng"])
 
+    def test_an_error_lists_names_in_sorted_order(self):
+        # Eight names, so that an unsorted set is not in order by chance.
+        typos = [f"typo{n}" for n in range(8)]
+        with self.assertRaisesRegex(ValueError, ": " + ", ".join(typos) + "$"):
+            compare(self.base, self.reranked, reversed(typos))
+
     def test_declared_names_must_be_a_list_not_one_string(self):
         for declared in ("ranking", b"ranking", [1], [("ranking",)], [None]):
             with (
