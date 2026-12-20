@@ -152,11 +152,11 @@ class OutputChecksTest(unittest.TestCase):
     def test_a_malformed_output_is_refused_with_the_rule_that_it_breaks(self):
         stage = Stage(RETRIEVE, OK, {})
         for arguments, rule in (
-            ((1, OK, ("d1",)), "query_id must be a string"),
+            ((1, OK, ("d1",)), "query_id must be a plain str"),
             (("q1", "skipped", ("d1",)), "status must be one of ok, timeout"),
-            (("q1", OK, ["d1"]), "results must be a tuple of strings"),
-            (("q1", OK, "d1"), "results must be a tuple of strings"),
-            (("q1", OK, (1,)), "results must be a tuple of strings"),
+            (("q1", OK, ["d1"]), "results must be a tuple of plain str"),
+            (("q1", OK, "d1"), "results must be a tuple of plain str"),
+            (("q1", OK, (1,)), "results must be a tuple of plain str"),
             (("q1", TIMEOUT, ("d1",)), "a query that timed out has no results"),
             (("q1", OK, ("d1",), [stage]), "trace must be a tuple of Stage"),
             (("q1", OK, ("d1",), ("retrieve",)), "trace must be a tuple of Stage"),
@@ -181,7 +181,9 @@ class OutputChecksTest(unittest.TestCase):
                 self.assertRaisesRegex(RecordError, f"^malformed output: {rule}: "),
             ):
                 Output(*arguments)
-        with self.assertRaisesRegex(RecordError, "the name of a run must be a string"):
+        with self.assertRaisesRegex(
+            RecordError, "the name of a run must be a plain str"
+        ):
             Run(pair, tiny_run().system, tiny_run().scoring, OUTPUTS)
         # One such code point alone reads back unchanged.
         self.assertEqual(Output("q1", OK, ("\ud800",)).results, ("\ud800",))
@@ -545,13 +547,29 @@ class BundleTest(unittest.TestCase):
         for change in (
             lambda b: b.update(reviewed_by="nobody"),
             lambda b: b["outputs"][0].update(note="edited"),
-            lambda b: b["outputs"][0]["trace"][0].update(note="edited"),
             lambda b: b["manifest"].update(note="edited"),
         ):
             with self.subTest(change=change):
                 save(traced_run(), self.path)
                 self.edit(change)
                 with self.assertRaisesRegex(RecordError, "not a run bundle"):
+                    load(self.path)
+
+    def test_a_stage_that_is_not_a_stage_record_is_refused_by_query(self):
+        # Python words the cause in another way on each version, so the test
+        # checks the part that the module writes.
+        for change in (
+            lambda stages: stages[0].update(note="edited"),
+            lambda stages: stages[0].pop("attributes"),
+            lambda stages: stages.__setitem__(0, "retrieve"),
+            lambda stages: stages.__setitem__(0, ["retrieve", "ok", {}]),
+        ):
+            with self.subTest(change=change):
+                save(traced_run(), self.path)
+                bundle = json.loads(self.path.read_text())
+                change(bundle["outputs"][1]["trace"])
+                self.path.write_text(json.dumps(bundle))
+                with self.assertRaisesRegex(RecordError, "^q2: not a stage: "):
                     load(self.path)
 
     def test_a_list_that_became_an_object_is_refused(self):
@@ -618,6 +636,34 @@ class BundleTest(unittest.TestCase):
                             " 66 deep",
                         )
                     save(self.run_, self.path)
+
+    def test_parse_refuses_a_value_that_python_cannot_print(self):
+        # load() reads only what JSON can hold. parse() takes any dict.
+        deep = ()
+        for _ in range(5_000):
+            deep = (deep,)
+        values = [deep]
+        if getattr(sys, "get_int_max_str_digits", lambda: 0)():
+            values.append(10**5000)
+        changes = {
+            "run name": lambda b, value: b.update(name=value),
+            "query id": lambda b, value: b["outputs"][0].update(query_id=value),
+            "status": lambda b, value: b["outputs"][0].update(status=value),
+            "result": lambda b, value: b["outputs"][0].update(results=[value]),
+            "artifact name": lambda b, value: b["system"].update({value: 1}),
+            "manifest entry": lambda b, value: b["manifest"]["system"].update(
+                {value: "0" * 64}
+            ),
+        }
+        for value in values:
+            for part, change in changes.items():
+                bundle = json.loads(self.path.read_text())
+                change(bundle, value)
+                with (
+                    self.subTest(part=part, kind=type(value).__name__),
+                    self.assertRaises(RecordError),
+                ):
+                    parse(bundle)
 
     def test_a_removed_manifest_entry_is_refused(self):
         self.edit(lambda b: b["manifest"]["system"].pop("corpus"))
@@ -698,11 +744,6 @@ class BundleTest(unittest.TestCase):
             lambda b: b.pop("outputs"),
             lambda b: b["outputs"][0].pop("status"),
             lambda b: b["outputs"][0].pop("trace"),
-            lambda b: b["outputs"][0].update(trace=["retrieve"]),
-            lambda b: b["outputs"][0].update(trace=[{"name": "retrieve"}]),
-            lambda b: b["outputs"][0].update(
-                trace=[{"name": "retrieve", "status": "ok", "attributes": {}, "x": 1}]
-            ),
             lambda b: b.update(outputs="q1"),
             lambda b: b.update(outputs={}),
             lambda b: b.update(manifest=["system"]),
@@ -1118,10 +1159,25 @@ class TraceContractTest(unittest.TestCase):
         class Name(str):
             pass
 
-        for arguments in ((Name(RETRIEVE), OK, {}), (RETRIEVE, Name(OK), {})):
-            with self.subTest(arguments=arguments), self.assertRaises(RecordError):
+        for arguments, problem in (
+            ((Name(RETRIEVE), OK, {}), "^the name of a stage must be a plain str"),
+            ((RETRIEVE, Name(OK), {}), "^retrieve: status must be a plain str"),
+            ((7, OK, {}), "^the name of a stage must be a plain str, not int: 7$"),
+            (
+                (RETRIEVE, None, {}),
+                "^retrieve: status must be a plain str, not NoneType",
+            ),
+        ):
+            with (
+                self.subTest(arguments=arguments),
+                self.assertRaisesRegex(
+                    RecordError, f"{problem}, not Name: '|{problem}"
+                ),
+            ):
                 Stage(*arguments)
-        with self.assertRaisesRegex(RecordError, "status must be one of ok, timeout"):
+        with self.assertRaisesRegex(
+            RecordError, "^malformed output: status must be a plain"
+        ):
             Output("q1", Name(OK), ("d1",))
 
     def test_an_attribute_name_that_is_not_a_plain_string_is_refused(self):
@@ -1129,10 +1185,13 @@ class TraceContractTest(unittest.TestCase):
         class Name(str):
             pass
 
+        problem = (
+            "^retrieve: the name of an attribute must be a plain str, not Name: 'ids'$"
+        )
         for value in (["d1"], {1, 2}, float("nan")):
             with (
                 self.subTest(value=value),
-                self.assertRaisesRegex(RecordError, "^retrieve: attribute is not in"),
+                self.assertRaisesRegex(RecordError, problem),
             ):
                 Stage(RETRIEVE, OK, {Name("ids"): value})
 
@@ -1146,12 +1205,14 @@ class TraceContractTest(unittest.TestCase):
         has = "ATTRIBUTES has: ids, scores, elapsed_ms, request_id$"
         with self.assertRaisesRegex(RecordError, f"^retrieve: .*: candidates\\. {has}"):
             Stage(RETRIEVE, OK, {IDS: ["d1"], "candidates": ["d1"]})
-        with self.assertRaisesRegex(RecordError, f"^retrieve: .*: 7\\. {has}"):
+        with self.assertRaisesRegex(
+            RecordError, "^retrieve: the name of .*, not int: 7$"
+        ):
             Stage(RETRIEVE, OK, {7: ["d1"]})
 
     def test_a_value_of_the_wrong_shape_is_refused_by_name(self):
         wrong = {
-            IDS: ("d1", [1], ("d1",), None, {"d1": 1}),
+            IDS: ("d1", [1], None, {"d1": 1}),
             SCORES: (0.9, ["0.9"], [True]),
             ELAPSED_MS: ("5", True, None, [5]),
             REQUEST_ID: (7, None, ["run-a"]),
@@ -1175,13 +1236,25 @@ class TraceContractTest(unittest.TestCase):
                     Stage(RANK, OK, {name: value})
 
     def test_a_value_that_json_cannot_write_is_refused_as_not_plain_json(self):
-        # Each value has the shape that its attribute holds. JSON cannot write
-        # it, or reads it back as another value.
+        # Each value has the shape that its attribute holds, or has that shape
+        # after JSON has read it back. JSON cannot write it, or reads it back
+        # as another value or another type.
+        class Score(float):
+            """Stands for the number type of a numeric library."""
+
+        class Text(str):
+            pass
+
         unwritable = {
-            SCORES: ([0.9, float("nan")], [float("inf")]),
-            ELAPSED_MS: (float("nan"), float("-inf")),
-            IDS: (["\ud800\udc00"],),
-            REQUEST_ID: ("\ud800\udc00",),
+            SCORES: (
+                [0.9, float("nan")],
+                [float("inf")],
+                [Score(0.9), Score(0.8)],
+                (0.9, 0.8),
+            ),
+            ELAPSED_MS: (float("nan"), float("-inf"), Score(5.0)),
+            IDS: (["\ud800\udc00"], ("d1",), [Text("d1")]),
+            REQUEST_ID: ("\ud800\udc00", Text("run-a")),
         }
         for name, values in unwritable.items():
             for value in values:
@@ -1193,6 +1266,38 @@ class TraceContractTest(unittest.TestCase):
                     ),
                 ):
                     Stage(RANK, OK, {name: value})
+
+    def test_a_value_that_python_cannot_print_still_raises_a_record_error(self):
+        # An error message shows the value that it refuses. The repr of a
+        # value that nests 100,000 deep runs out of stack, and Python cannot
+        # write a number of more than 4,300 digits.
+        deep = []
+        for _ in range(100_000):
+            deep = [deep]
+        for part, build in {
+            "stage name": lambda: Stage(deep, OK, {}),
+            "query id": lambda: Output(deep, OK, ("d1",)),
+            "run name": lambda: tiny_run(name=deep),
+        }.items():
+            with self.subTest(part=part), self.assertRaises(RecordError):
+                build()
+        if not getattr(sys, "get_int_max_str_digits", lambda: 0)():
+            self.skipTest("this Python writes a number of any length")
+        huge = 10**5000
+        for part, build in {
+            "stage name": lambda: Stage(huge, OK, {}),
+            "stage status": lambda: Stage(RETRIEVE, huge, {}),
+            "stage attributes": lambda: Stage(RETRIEVE, OK, huge),
+            "attribute name": lambda: Stage(RETRIEVE, OK, {huge: 1}),
+            "query id": lambda: Output(huge, OK, ("d1",)),
+            "output status": lambda: Output("q1", huge, ("d1",)),
+            "result": lambda: Output("q1", OK, (huge,)),
+            "run name": lambda: tiny_run(name=huge),
+            "artifact": lambda: tiny_run(index=huge),
+            "name inside an artifact": lambda: tiny_run(ranking={huge: 1}),
+        }.items():
+            with self.subTest(part=part), self.assertRaises(RecordError):
+                build()
 
     def test_a_number_that_python_cannot_write_raises_a_record_error(self):
         # Python refuses to write a number of more than 4,300 digits, and it

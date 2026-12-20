@@ -134,25 +134,30 @@ class Stage:
     attributes: dict[str, Any]
 
     def __post_init__(self) -> None:
-        if type(self.name) is not str or self.name not in STAGES:
+        if type(self.name) is not str:
+            raise RecordError(f"the name of a stage {_not_plain_str(self.name)}")
+        if self.name not in STAGES:
             raise RecordError(
                 f"stage {self.name!r} is not in the trace contract."
                 f" STAGES has: {', '.join(STAGES)}"
             )
-        if type(self.status) is not str or self.status not in STATUSES:
+        if type(self.status) is not str:
+            raise RecordError(f"{self.name}: status {_not_plain_str(self.status)}")
+        if self.status not in STATUSES:
             raise RecordError(
                 f"{self.name}: status must be one of {', '.join(STATUSES)},"
                 f" not {self.status!r}"
             )
         if type(self.attributes) is not dict:
             raise RecordError(
-                f"{self.name}: attributes must be a dict, not {self.attributes!r}"
+                f"{self.name}: attributes must be a dict, not {_show(self.attributes)}"
             )
-        if unknown := {
-            str(name)
-            for name in self.attributes
-            if type(name) is not str or name not in ATTRIBUTES
-        }:
+        for name in self.attributes:
+            if type(name) is not str:
+                raise RecordError(
+                    f"{self.name}: the name of an attribute {_not_plain_str(name)}"
+                )
+        if unknown := self.attributes.keys() - ATTRIBUTES.keys():
             raise RecordError(
                 f"{self.name}: attribute is not in the trace contract: {_names(unknown)}."
                 f" ATTRIBUTES has: {', '.join(ATTRIBUTES)}"
@@ -160,7 +165,11 @@ class Stage:
         unwritable = _not_json(self.attributes)
         for name, value in self.attributes.items():
             entry = ATTRIBUTES[name]
-            if name in unwritable and entry.accepts(value):
+            # A tuple of ids or a float of another library has the right
+            # shape only after JSON has read it back.
+            if name in unwritable and (
+                entry.accepts(value) or entry.accepts(_read_back(value))
+            ):
                 raise RecordError(
                     f"{self.name}: the value of {name} is not plain JSON data"
                 )
@@ -192,19 +201,21 @@ class Output:
 
     def __post_init__(self) -> None:
         if problem := self._shape_problem():
-            raise RecordError(f"malformed output: {problem}: {self!r}")
+            raise RecordError(f"malformed output: {problem}: {_show(self)}")
         if self.trace and (problem := self._trace_problem()):
             raise RecordError(f"{self.query_id}: {problem}")
 
     def _shape_problem(self) -> str | None:
         if type(self.query_id) is not str:
-            return "query_id must be a string"
-        if type(self.status) is not str or self.status not in STATUSES:
+            return "query_id must be a plain str"
+        if type(self.status) is not str:
+            return "status must be a plain str"
+        if self.status not in STATUSES:
             return f"status must be one of {', '.join(STATUSES)}"
         if type(self.results) is not tuple or any(
             type(result) is not str for result in self.results
         ):
-            return "results must be a tuple of strings"
+            return "results must be a tuple of plain str"
         if _not_json({"ids": [self.query_id, *self.results]}):
             return "JSON would not read back the query id and the results unchanged"
         if self.status == TIMEOUT and self.results:
@@ -291,8 +302,8 @@ class Run:
 
         if type(self.name) is not str or _not_json({"name": self.name}):
             raise RecordError(
-                "the name of a run must be a string that JSON reads back unchanged:"
-                f" {self.name!r}"
+                "the name of a run must be a plain str that JSON reads back"
+                f" unchanged: {_show(self.name)}"
             )
         if type(self.system) is not dict or type(self.scoring) is not dict:
             raise fail("system and scoring must each be a dict of artifacts")
@@ -633,7 +644,7 @@ def parse(bundle: dict[str, Any]) -> Run:
         current = run.manifest
         stale = stored.changed(current)
     except (AttributeError, KeyError, TypeError) as error:
-        raise RecordError(f"not a run bundle: {error!r}") from error
+        raise RecordError(f"not a run bundle: {_show(error)}") from error
     if stored.name != current.name:
         stale.add("name")
     if (stored.outputs, stored.rows) != (current.outputs, current.rows):
@@ -660,10 +671,13 @@ def _parse_row(row: Any) -> Output:
     fields = dict(_expect(dict, row))
     results = tuple(_expect(list, fields.pop("results")))
     stages = _expect(list, fields.pop("trace"))
+    query = _label(fields.get("query_id"))
     try:
         trace = tuple(Stage(**_expect(dict, stage)) for stage in stages)
     except RecordError as error:
-        raise RecordError(f"{fields.get('query_id')}: {error}") from error
+        raise RecordError(f"{query}: {error}") from error
+    except TypeError as error:
+        raise RecordError(f"{query}: not a stage: {error}") from error
     return Output(results=results, trace=trace, **fields)
 
 
@@ -704,7 +718,7 @@ def _not_json(artifacts: dict[Any, Any]) -> set[str]:
             return False
 
     return {
-        str(name) for name, value in artifacts.items() if not unchanged(name, value)
+        _label(name) for name, value in artifacts.items() if not unchanged(name, value)
     }
 
 
@@ -746,4 +760,35 @@ def _same(read: Any, written: Any) -> bool:
 
 
 def _names(names: Iterable[Any]) -> str:
-    return ", ".join(sorted(str(name) for name in names))
+    return ", ".join(sorted(_label(name) for name in names))
+
+
+def _label(name: Any) -> str:
+    """Give a name for an error message. A name that is not a plain str is
+    shown with its quotes or its type, because it can print like a plain one."""
+    return name if type(name) is str else _show(name)
+
+
+def _show(value: Any) -> str:
+    """Give the repr of a value for an error message.
+
+    Python cannot write the repr of a number of more than 4,300 digits, and
+    the repr of a value that nests very deep runs out of stack. Neither
+    failure may replace the error that the message belongs to.
+    """
+    try:
+        return repr(value)
+    except (ValueError, RecursionError):
+        return f"a value of type {type(value).__name__}"
+
+
+def _not_plain_str(value: Any) -> str:
+    return f"must be a plain str, not {type(value).__name__}: {_show(value)}"
+
+
+def _read_back(value: Any) -> Any:
+    """Return a value as JSON reads it back, or None if JSON cannot write it."""
+    try:
+        return json.loads(json.dumps(value, allow_nan=False))
+    except (TypeError, ValueError, RecursionError):
+        return None
