@@ -12,8 +12,32 @@ import platform
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from repro_eval import OK, TIMEOUT, Output, RecordError, Run
-from repro_eval import compare, digest, load, paired_deltas, parse, save, summarize
+from repro_eval import (
+    ATTRIBUTES,
+    CUT,
+    ELAPSED_MS,
+    IDS,
+    OK,
+    RANK,
+    REQUEST_ID,
+    RETRIEVE,
+    SCORES,
+    STAGES,
+    TIMEOUT,
+    Output,
+    RecordError,
+    Run,
+    Stage,
+    compare,
+    digest,
+    load,
+    normalize,
+    paired_deltas,
+    parse,
+    save,
+    stage_diff,
+    summarize,
+)
 
 HERE = Path(__file__).resolve().parent
 OUT = HERE.parent / "results" / "evaluation"
@@ -24,20 +48,66 @@ CATALOG = [f"b{i:02}" for i in range(30)]
 # "relevant_first" queries and second for the rest.
 RANKING_V1 = {"version": "v1", "relevant_first": 10}
 RANKING_V2 = {"version": "v2", "relevant_first": 15}
+KEPT = 3
+TIMEOUT_MS = 500
 
 ROW = "{:<16}{:<13}{:<11}{:<22}{}"
+LEGEND = "{:<25}= {}"
 
 
-def fixture_run(name, ranking=RANKING_V1, corpus_revision=1, timeouts=()):
-    """Build one authored run. "timeouts" injects a failure for those queries."""
+def retrieve(i, corpus_revision):
+    """Return five candidates and their scores, with the relevant entry second.
+
+    In corpus revision 2, the queries q02, q07, q12, and q17 get a different
+    fifth candidate.
+    """
+    fifth = i + 5 if corpus_revision == 2 and i % 5 == 2 else i + 4
+    entries = (i + 1, i, i + 2, i + 3, fifth)
+    return [CATALOG[entry] for entry in entries], [0.9, 0.8, 0.7, 0.6, 0.5]
+
+
+def rank(i, ids, scores, ranking):
+    """Move the relevant entry to the top for the first "relevant_first" queries."""
+    if i >= ranking["relevant_first"]:
+        return list(ids), list(scores)
+    return [ids[1], ids[0], *ids[2:]], [0.95, scores[0], *scores[2:]]
+
+
+def fixture_output(name, i, ranking, corpus_revision, delay_ms, times_out):
+    """Run one query through the authored stages and record each of them."""
+    query_id = QUERY_IDS[i]
+
+    def stage(stage_name, elapsed_ms, ids=None, scores=None):
+        attributes = {REQUEST_ID: f"{name}-{query_id}", ELAPSED_MS: elapsed_ms}
+        if ids is None:
+            return Stage(stage_name, TIMEOUT, attributes)
+        return Stage(stage_name, OK, {**attributes, IDS: ids, SCORES: scores})
+
+    candidates = retrieve(i, corpus_revision)
+    retrieved = stage(RETRIEVE, 12 + delay_ms, *candidates)
+    if times_out:
+        return Output(query_id, TIMEOUT, (), (retrieved, stage(RANK, TIMEOUT_MS)))
+    ids, scores = rank(i, *candidates, ranking)
+    ranked = stage(RANK, 30 + delay_ms, ids, scores)
+    cut = stage(CUT, 1 + delay_ms, ids[:KEPT], scores[:KEPT])
+    return Output(query_id, OK, tuple(ids[:KEPT]), (retrieved, ranked, cut))
+
+
+def fixture_run(name, ranking=RANKING_V1, corpus_revision=1, timeouts=(), delay_ms=0):
+    """Build one authored run.
+
+    "timeouts" lists the queries whose rank stage times out. No clock runs.
+    The fixture adds "delay_ms" to every authored timing, so that each
+    execution records its own elapsed_ms.
+    """
     corpus = [{"id": entry, "revision": corpus_revision} for entry in CATALOG]
     system = {
         "queries": {q: f"find catalog entry {i}" for i, q in enumerate(QUERY_IDS)},
         "corpus": corpus,
         "index": {"built_from": digest(corpus), "entries": len(corpus)},
         "ranking": ranking,
-        "retrieval": {"depth": 3},
-        "execution": {"timeout_ms": 500},
+        "retrieval": {"candidates": 5, "kept": KEPT},
+        "execution": {"timeout_ms": TIMEOUT_MS},
         "code": {
             path.name: digest(path.read_text())
             for path in (HERE / "repro_eval.py", HERE / "evaluation_runs.py")
@@ -48,16 +118,11 @@ def fixture_run(name, ranking=RANKING_V1, corpus_revision=1, timeouts=()):
         "labels": {q: [CATALOG[i]] for i, q in enumerate(QUERY_IDS)},
         "evaluator": {"metric": "hit", "k": 1},
     }
-    outputs = []
-    for i, query_id in enumerate(QUERY_IDS):
-        relevant, other, another = CATALOG[i], CATALOG[i + 1], CATALOG[i + 2]
-        if query_id in timeouts:
-            outputs.append(Output(query_id, TIMEOUT, ()))
-        elif i < ranking["relevant_first"]:
-            outputs.append(Output(query_id, OK, (relevant, other, another)))
-        else:
-            outputs.append(Output(query_id, OK, (other, relevant, another)))
-    return Run(name, system, scoring, tuple(outputs))
+    outputs = tuple(
+        fixture_output(name, i, ranking, corpus_revision, delay_ms, q in timeouts)
+        for i, q in enumerate(QUERY_IDS)
+    )
+    return Run(name, system, scoring, outputs)
 
 
 def build_cases():
@@ -66,12 +131,14 @@ def build_cases():
     hit_at_3 = {**baseline.scoring, "evaluator": {"metric": "hit", "k": 3}}
     return baseline, [
         (
-            fixture_run("ranking-change", ranking=RANKING_V2),
+            fixture_run("ranking-change", ranking=RANKING_V2, delay_ms=1),
             "ranking v2",
             ["ranking"],
         ),
         (
-            fixture_run("confounded", ranking=RANKING_V2, corpus_revision=2),
+            fixture_run(
+                "confounded", ranking=RANKING_V2, corpus_revision=2, delay_ms=2
+            ),
             "ranking v2 and corpus revision 2",
             ["ranking"],
         ),
@@ -81,7 +148,7 @@ def build_cases():
             ["evaluator"],
         ),
         (
-            fixture_run("partial", timeouts=["q19"]),
+            fixture_run("partial", timeouts=["q19"], delay_ms=3),
             "baseline rerun with a timeout on q19",
             [],
         ),
@@ -104,6 +171,24 @@ def describe_delta(verdict, baseline, candidate):
     }
 
 
+def describe_stages(baseline, candidate):
+    """Report how many rows differ, and the first stage where each one does."""
+    rows = {output.query_id: output for output in candidate.outputs}
+    pairs = [(output, rows[output.query_id]) for output in baseline.outputs]
+    return {
+        "rows_that_differ": {
+            "as_stored": sum(
+                digest(asdict(before)) != digest(asdict(after))
+                for before, after in pairs
+            ),
+            "as_compared": sum(
+                normalize(before) != normalize(after) for before, after in pairs
+            ),
+        },
+        **asdict(stage_diff(baseline, candidate)),
+    }
+
+
 def tamper_check(path):
     """Edit one label in a copy of a stored bundle, then try to load the copy."""
     bundle = json.loads(path.read_text())
@@ -122,21 +207,32 @@ def store(run):
     return load(path)
 
 
+def describe_run(run, description):
+    timeouts = {
+        output.query_id: output.trace[-1].name
+        for output in run.outputs
+        if output.status == TIMEOUT
+    }
+    return {"description": description, **asdict(summarize(run)), "timeouts": timeouts}
+
+
 def build_report():
     OUT.mkdir(parents=True, exist_ok=True)
     baseline, candidates = build_cases()
     baseline = store(baseline)
     baseline_summary = summarize(baseline)
-    runs = {baseline.name: {"description": "reference run", **asdict(baseline_summary)}}
+    runs = {baseline.name: describe_run(baseline, "reference run")}
     comparisons = {}
     for candidate, description, declared in candidates:
         run = store(candidate)
-        summary = summarize(run)
         verdict = compare(baseline, run, declared)
-        runs[run.name] = {"description": description, **asdict(summary)}
+        runs[run.name] = describe_run(run, description)
         comparisons[run.name] = {
             **asdict(verdict),
-            "per_query_delta": describe_delta(verdict, baseline_summary, summary),
+            "per_query_delta": describe_delta(
+                verdict, baseline_summary, summarize(run)
+            ),
+            "stage_diff": describe_stages(baseline, run),
         }
     return {
         "fixture": {
@@ -153,6 +249,7 @@ def build_report():
 
 def render(report):
     fixture, runs = report["fixture"], report["runs"]
+    not_compared = [name for name, entry in ATTRIBUTES.items() if not entry.compared]
     lines = [
         f"Evaluation report ({fixture['description']}: {fixture['queries']} queries,"
         f" {fixture['catalog_entries']} catalog entries)",
@@ -177,8 +274,19 @@ def render(report):
         )
     lines += [
         "",
-        "completed-query mean     = hits / completed queries",
-        "attempted-query hit rate = hits / attempted queries (success-and-hit)",
+        LEGEND.format("completed-query mean", "hits / completed queries"),
+        LEGEND.format(
+            "attempted-query hit rate",
+            "hits / attempted queries (success-and-hit)",
+        ),
+        LEGEND.format(
+            "rows as compared",
+            f"per-query output rows without {' and '.join(not_compared)}",
+        ),
+        LEGEND.format(
+            "id overlap (n/m)",
+            "n ids in both runs, of m ids in either run, at that stage",
+        ),
     ]
 
     def field(label, value):
@@ -186,6 +294,11 @@ def render(report):
 
     def listed(names):
         return ", ".join(names) or "none"
+
+    def overlap(divergence):
+        if divergence["id_overlap"] is None:
+            return "unknown"
+        return "{}/{}".format(*divergence["id_overlap"])
 
     for number, (name, run) in enumerate(runs.items(), 1):
         lines += ["", f"[{number}/{len(runs)}] {name}: {run['description']}"]
@@ -205,7 +318,7 @@ def render(report):
             )
         else:
             field("outputs", "changed (allowed: a declared system artifact changed)")
-        timeouts = [q for q, score in run["scores"].items() if score is None]
+        timeouts = [f"{q} at {stage}" for q, stage in run["timeouts"].items()]
         field(
             "coverage",
             f"{run['completed']} / {run['attempted']} completed;"
@@ -214,14 +327,39 @@ def render(report):
         delta = comparison["per_query_delta"]
         if "withheld" in delta:
             field("per-query delta", f"withheld ({delta['withheld']})")
-            continue
+        else:
+            field(
+                "per-query delta",
+                f"mean {delta['mean']:+.6f} over {delta['pairs']} pairs;"
+                f" up {len(delta['up'])}, same {delta['same']},"
+                f" down {len(delta['down'])}",
+            )
+            field("moved up", listed(delta["up"]))
+            field("moved down", listed(delta["down"]))
+        stages = comparison["stage_diff"]
+        differ, diverged = stages["rows_that_differ"], stages["diverged"]
+        attempted = run["attempted"]
         field(
-            "per-query delta",
-            f"mean {delta['mean']:+.6f} over {delta['pairs']} pairs;"
-            f" up {len(delta['up'])}, same {delta['same']}, down {len(delta['down'])}",
+            "rows that differ",
+            f"{differ['as_stored']} of {attempted} as stored,"
+            f" {differ['as_compared']} of {attempted} as compared",
         )
-        field("moved up", listed(delta["up"]))
-        field("moved down", listed(delta["down"]))
+        first = {
+            stage: [q for q, found in diverged.items() if found["stage"] == stage]
+            for stage in STAGES
+        }
+        traced = len(stages["identical"]) + len(diverged)
+        field(
+            "first divergence",
+            ", ".join(f"{stage} {len(queries)}" for stage, queries in first.items())
+            + f" ({traced} of {attempted} queries traced)",
+        )
+        for stage, queries in first.items():
+            if queries:
+                field(
+                    f"first at {stage}",
+                    ", ".join(f"{q} ({overlap(diverged[q])})" for q in queries),
+                )
     check = report["tamper_check"]
     lines += [
         "",
