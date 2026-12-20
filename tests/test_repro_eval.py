@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections import OrderedDict, defaultdict
 from dataclasses import replace
 from pathlib import Path
 
@@ -168,6 +169,22 @@ class OutputChecksTest(unittest.TestCase):
     def test_a_completed_query_may_return_nothing(self):
         self.assertEqual(Output("q1", OK, ()).results, ())
 
+    def test_an_id_that_json_would_read_back_as_another_string_is_refused(self):
+        # JSON writes these two code points as one escaped pair and reads the
+        # pair back as one character, so a saved run would not load back equal.
+        pair = "\ud800\udc00"
+        rule = "JSON would not read back the query id and the results unchanged"
+        for arguments in ((pair, OK, ()), ("q1", OK, ("d1", pair))):
+            with (
+                self.subTest(arguments=ascii(arguments)),
+                self.assertRaisesRegex(RecordError, f"^malformed output: {rule}: "),
+            ):
+                Output(*arguments)
+        with self.assertRaisesRegex(RecordError, "the name of a run must be a string"):
+            Run(pair, tiny_run().system, tiny_run().scoring, OUTPUTS)
+        # One such code point alone reads back unchanged.
+        self.assertEqual(Output("q1", OK, ("\ud800",)).results, ("\ud800",))
+
 
 class RunChecksTest(unittest.TestCase):
     def test_a_valid_run_is_accepted(self):
@@ -238,6 +255,52 @@ class RunChecksTest(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertRaisesRegex(RecordError, "not plain JSON data: index"):
                     tiny_run(index=value)
+
+    def test_an_artifact_that_json_reads_back_as_another_type_is_refused(self):
+        # Each value equals what JSON reads back. JSON still returns a plain
+        # dict, list, or string in its place, and save() cannot write the
+        # first one on Python 3.10.
+        class Name(str):
+            pass
+
+        for value in (
+            defaultdict(list, {"rev": [1]}),
+            OrderedDict(rev=1),
+            {"rev": [Name("r1")]},
+            [{"nested": OrderedDict(rev=1)}],
+        ):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(RecordError, "not plain JSON data: index"),
+            ):
+                tiny_run(index=value)
+        self.assertEqual(
+            tiny_run(index={"rev": [1, 1.0, True, None, "r1"]}).name, "tiny"
+        )
+
+    def test_an_artifact_that_is_nested_too_deeply_raises_only_a_record_error(self):
+        def nested(depth):
+            value = []
+            for _ in range(depth):
+                value = [value]
+            return value
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "deep.json"
+        with self.assertRaisesRegex(RecordError, "not plain JSON data: index"):
+            tiny_run(index=nested(100_000))
+        # At this depth, some Python versions can build the run and cannot
+        # save it. Others can save it and load it.
+        for depth in (300, 600, 900):
+            with self.subTest(depth=depth):
+                try:
+                    run = tiny_run(index=nested(depth))
+                    save(run, path)
+                    loaded = load(path)
+                except RecordError:
+                    continue
+                self.assertEqual(loaded, run)
 
     def test_a_scoring_artifact_that_json_would_change_is_refused(self):
         scoring = {**tiny_run().scoring, "judge": {1, 2}}
@@ -453,7 +516,7 @@ class BundleTest(unittest.TestCase):
                     load(self.path)
 
     def test_a_file_that_is_not_json_is_refused(self):
-        for content in (self.path.read_bytes()[:100], b"", b"\xff\xfe"):
+        for content in (self.path.read_bytes()[:100], b"", b"\xff\xfe", b"[" * 200_000):
             with self.subTest(content=content[:20]):
                 self.path.write_bytes(content)
                 with self.assertRaisesRegex(RecordError, "not a run bundle"):
@@ -593,6 +656,22 @@ class BundleTest(unittest.TestCase):
         problem = f"^{query}: retrieve: the value of scores does not fit"
         with self.assertRaisesRegex(RecordError, problem):
             load(self.path)
+
+    def test_a_file_with_a_name_twice_in_one_object_is_refused(self):
+        # json.loads() keeps the last of two equal names. An edited value in
+        # front of the real one would load without a trace of the edit.
+        text = self.path.read_text()
+        real = '"ranking": "r1"'
+        self.assertEqual(text.count(real), 1)
+        self.path.write_text(text.replace(real, f'"ranking": "r9",\n    {real}'))
+        with self.assertRaisesRegex(RecordError, "not a run bundle: .*twice.*ranking"):
+            load(self.path)
+
+    def test_parse_names_a_manifest_entry_that_is_not_a_string(self):
+        bundle = json.loads(self.path.read_text())
+        bundle["manifest"]["system"][7] = "0" * 64
+        with self.assertRaisesRegex(RecordError, "its manifest: 7$"):
+            parse(bundle)
 
     def test_a_hash_shows_consistency_not_authorship(self):
         # Someone who rewrites an artifact and its manifest entry passes load.
@@ -928,6 +1007,24 @@ class TraceContractTest(unittest.TestCase):
                     self.assertRaisesRegex(RecordError, problem),
                 ):
                     Stage(RANK, OK, {name: value})
+
+    def test_a_value_that_json_cannot_write_is_refused_like_any_malformed_value(self):
+        # Python refuses to write a number of more than 4,300 digits, and it
+        # raises a plain ValueError. Stage raises a RecordError in its place.
+        if not getattr(sys, "get_int_max_str_digits", lambda: 0)():
+            self.skipTest("this Python writes a number of any length")
+        marker = {
+            "truncated": True,
+            "size_bytes": 10**5000,
+            "max_bytes": 0,
+            "sha256": "0" * 64,
+        }
+        for attributes in ({IDS: marker}, {ELAPSED_MS: 10**5000}):
+            with (
+                self.subTest(attributes=list(attributes)),
+                self.assertRaisesRegex(RecordError, "does not fit the trace contract"),
+            ):
+                Stage(RETRIEVE, OK, attributes)
 
     def test_an_error_for_two_wrong_values_names_the_first_in_sorted_order(self):
         with self.assertRaisesRegex(RecordError, "^rank: the value of ids does not"):

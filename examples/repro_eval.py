@@ -148,10 +148,12 @@ class Stage:
                 f"{self.name}: attribute is not in the trace contract: {_names(unknown)}."
                 f" ATTRIBUTES has: {', '.join(ATTRIBUTES)}"
             )
-        wrong = _not_json(self.attributes) | {
+        wrong = _not_json(self.attributes)
+        wrong |= {
             name
             for name, value in self.attributes.items()
-            if not (_is_marker(value) or ATTRIBUTES[name].accepts(value))
+            if name not in wrong
+            and not (_is_marker(value) or ATTRIBUTES[name].accepts(value))
         }
         if wrong:
             name = min(wrong)
@@ -195,6 +197,8 @@ class Output:
             type(result) is not str for result in self.results
         ):
             return "results must be a tuple of strings"
+        if _not_json({"ids": [self.query_id, *self.results]}):
+            return "JSON would not read back the query id and the results unchanged"
         if self.status == TIMEOUT and self.results:
             return "a query that timed out has no results"
         if type(self.trace) is not tuple or any(
@@ -271,8 +275,11 @@ class Run:
         def fail(problem: str) -> RecordError:
             return RecordError(f"{self.name}: {problem}")
 
-        if type(self.name) is not str:
-            raise RecordError(f"the name of a run must be a string: {self.name!r}")
+        if type(self.name) is not str or _not_json({"name": self.name}):
+            raise RecordError(
+                "the name of a run must be a string that JSON reads back unchanged:"
+                f" {self.name!r}"
+            )
         if type(self.system) is not dict or type(self.scoring) is not dict:
             raise fail("system and scoring must each be a dict of artifacts")
         if type(self.outputs) is not tuple or any(
@@ -569,15 +576,19 @@ def cap(run: Run, max_bytes: int) -> Run:
 
 def save(run: Run, path: str | Path) -> None:
     """Write a run and its manifest as one JSON bundle."""
-    bundle = {**asdict(run), "manifest": asdict(run.manifest)}
-    Path(path).write_text(json.dumps(bundle, indent=2, sort_keys=True) + "\n")
+    try:
+        bundle = {**asdict(run), "manifest": asdict(run.manifest)}
+        text = json.dumps(bundle, indent=2, sort_keys=True)
+    except RecursionError as error:
+        raise RecordError(f"{run.name}: an artifact is nested too deeply") from error
+    Path(path).write_text(text + "\n")
 
 
 def load(path: str | Path) -> Run:
     """Read a bundle. Refuse it if any content no longer matches its manifest."""
     try:
-        bundle = json.loads(Path(path).read_text())
-    except ValueError as error:
+        bundle = json.loads(Path(path).read_text(), object_pairs_hook=_no_repeats)
+    except (ValueError, RecursionError) as error:
         raise RecordError(f"not a run bundle: {error!r}") from error
     return parse(bundle)
 
@@ -606,6 +617,15 @@ def parse(bundle: dict[str, Any]) -> Run:
             f"{run.name}: content does not match its manifest: {_names(stale)}"
         )
     return run
+
+
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Build one JSON object. json.loads() keeps the last of two equal names
+    and raises no error, so a file could hold a value that no check reads."""
+    names = Counter(name for name, _ in pairs)
+    if repeated := {name for name, count in names.items() if count > 1}:
+        raise ValueError(f"a name occurs twice in one object: {_names(repeated)}")
+    return dict(pairs)
 
 
 def _parse_row(row: Any) -> Output:
@@ -651,8 +671,8 @@ def _not_json(artifacts: dict[Any, Any]) -> set[str]:
     def unchanged(name: Any, value: Any) -> bool:
         try:
             text = json.dumps({name: value}, allow_nan=False)
-            return json.loads(text) == {name: value}
-        except (TypeError, ValueError):
+            return _same(json.loads(text), {name: value})
+        except (TypeError, ValueError, RecursionError):
             return False
 
     return {
@@ -660,5 +680,22 @@ def _not_json(artifacts: dict[Any, Any]) -> set[str]:
     }
 
 
-def _names(names: Iterable[str]) -> str:
-    return ", ".join(sorted(names))
+def _same(read: Any, written: Any) -> bool:
+    """Say whether two values are equal and have the same type at every level.
+
+    A defaultdict equals the dict that JSON reads back, and a subclass of str
+    equals the plain string. JSON reads neither value back unchanged.
+    """
+    if type(read) is not type(written):
+        return False
+    if type(read) is dict:
+        return read.keys() == written.keys() and all(
+            _same(read[key], written[key]) for key in read
+        )
+    if type(read) is list:
+        return len(read) == len(written) and all(map(_same, read, written))
+    return read == written
+
+
+def _names(names: Iterable[Any]) -> str:
+    return ", ".join(sorted(str(name) for name in names))
