@@ -123,8 +123,9 @@ class Stage:
     """What one pipeline stage recorded for one query.
 
     name is one of STAGES and status is OK or TIMEOUT. attributes maps names
-    from ATTRIBUTES to values. A value is what its Attribute accepts, or the
-    marker that cap() leaves in place of a value over the size limit.
+    from ATTRIBUTES to values. Every value is plain JSON data. A value is
+    what its Attribute accepts, or the marker that cap() leaves in place of
+    a value over the size limit.
 
     A Stage keeps the dict that you pass to it. Treat a Stage as read-only.
     """
@@ -164,19 +165,14 @@ class Stage:
             )
         unwritable = _not_json(self.attributes)
         for name, value in self.attributes.items():
-            entry = ATTRIBUTES[name]
-            # A tuple of ids or a float of another library has the right
-            # shape only after JSON has read it back.
-            if name in unwritable and (
-                entry.accepts(value) or entry.accepts(_read_back(value))
-            ):
+            if name in unwritable:
                 raise RecordError(
                     f"{self.name}: the value of {name} is not plain JSON data"
                 )
-            if name in unwritable or not (_is_marker(value) or entry.accepts(value)):
+            if not (_is_marker(value) or ATTRIBUTES[name].accepts(value)):
                 raise RecordError(
                     f"{self.name}: the value of {name} does not fit the trace"
-                    f" contract. {name} holds: {entry.holds}"
+                    f" contract. {name} holds: {ATTRIBUTES[name].holds}"
                 )
 
 
@@ -749,16 +745,26 @@ def _same(read: Any, written: Any) -> bool:
     A defaultdict equals the dict that JSON reads back, and a subclass of str
     equals the plain string. JSON reads neither value back unchanged. JSON
     keeps the length of a list, so the function does not compare lengths.
+
+    The loop does not recurse. A value that nests deep therefore gets the
+    same answer on every Python version.
     """
-    if type(read) is not type(written):
-        return False
-    if type(read) is dict:
-        return read.keys() == written.keys() and all(
-            type(key) is str and _same(read[key], written[key]) for key in written
-        )
-    if type(read) is list:
-        return all(map(_same, read, written))
-    return read == written
+    pairs = [(read, written)]
+    while pairs:
+        read, written = pairs.pop()
+        if type(read) is not type(written):
+            return False
+        if type(read) is dict:
+            if read.keys() != written.keys():
+                return False
+            if any(type(key) is not str for key in written):
+                return False
+            pairs.extend((read[key], written[key]) for key in written)
+        elif type(read) is list:
+            pairs.extend(zip(read, written))
+        elif read != written:
+            return False
+    return True
 
 
 def _names(names: Iterable[Any]) -> str:
@@ -786,11 +792,3 @@ def _show(value: Any) -> str:
 
 def _not_plain_str(value: Any) -> str:
     return f"must be a plain str, not {type(value).__name__}: {_show(value)}"
-
-
-def _read_back(value: Any) -> Any:
-    """Return a value as JSON reads it back, or None if JSON cannot write it."""
-    try:
-        return json.loads(json.dumps(value, allow_nan=False))
-    except (TypeError, ValueError, RecursionError):
-        return None
