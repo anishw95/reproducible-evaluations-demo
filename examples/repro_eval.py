@@ -725,19 +725,21 @@ def _not_json(artifacts: dict[Any, Any]) -> set[str]:
 def _too_deep(value: Any, limit: int = MAX_DEPTH) -> bool:
     """Say whether a value nests lists and dicts more than limit deep.
 
-    The loop does not recurse, and it stops at the limit. A list that
-    contains itself therefore also ends the loop.
+    The loop does not recurse, and it stops at the limit. Each level holds
+    a list or a dict only once, even when the value has it in many places.
+    A list that contains itself therefore ends the loop, and the work does
+    not grow with each level.
     """
     level = [value]
     for _ in range(limit + 1):
+        nested = {id(item): item for item in level if type(item) in (dict, list)}
+        if not nested:
+            return False
         level = [
             item
-            for outer in level
-            if type(outer) in (dict, list)
+            for outer in nested.values()
             for item in (outer.values() if type(outer) is dict else outer)
         ]
-        if not level:
-            return False
     return True
 
 

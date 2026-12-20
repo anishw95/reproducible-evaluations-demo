@@ -287,8 +287,8 @@ class RunChecksTest(unittest.TestCase):
             self.assertEqual(tiny_run(index=value).system["index"], value)
 
     def test_an_artifact_may_nest_lists_and_dicts_up_to_a_fixed_depth(self):
-        def nested(depth, wrap):
-            value = 0
+        def nested(depth, wrap, innermost=0):
+            value = innermost
             for _ in range(depth):
                 value = wrap(value)
             return value
@@ -302,9 +302,16 @@ class RunChecksTest(unittest.TestCase):
         self.assertEqual(MAX_DEPTH, 64)
         for wrap in (lambda value: [value], lambda value: {"k": value}):
             with self.subTest(kind=type(wrap(0)).__name__):
-                run = tiny_run(index=nested(MAX_DEPTH, wrap))
-                save(run, path)
-                self.assertEqual(load(path), run)
+                # An empty list or dict is a level of its own.
+                deepest = (
+                    nested(MAX_DEPTH, wrap),
+                    nested(MAX_DEPTH - 1, wrap, []),
+                    nested(MAX_DEPTH - 1, wrap, {}),
+                )
+                for value in deepest:
+                    run = tiny_run(index=value)
+                    save(run, path)
+                    self.assertEqual(load(path), run)
                 # The rule does not depend on how deep the caller already is.
                 self.assertEqual(called_from(200, lambda: load(path)), run)
                 for depth in (MAX_DEPTH + 1, 500, 100_000):
@@ -321,13 +328,24 @@ class RunChecksTest(unittest.TestCase):
                 value = [value] if level % 2 else {"k": value}
             return value
 
+        def empty_inside(depth, innermost):
+            value = innermost
+            for _ in range(depth - 1):
+                value = [value]
+            return value
+
         itself = []
         itself.append(itself)
         too_deep = {
             "a branch that is not the first": [0, {"a": 1, "b": nested(MAX_DEPTH)}],
             "a list that contains itself": itself,
+            "an empty list is a level": empty_inside(MAX_DEPTH + 1, []),
+            "an empty dict is a level": empty_inside(MAX_DEPTH + 1, {}),
         }
         tiny_run(index=[0, {"a": 1, "b": nested(MAX_DEPTH - 2)}])
+        for innermost in ([], {}):
+            value = empty_inside(MAX_DEPTH, innermost)
+            self.assertEqual(tiny_run(index=value).system["index"], value)
         for case, value in too_deep.items():
             with (
                 self.subTest(case=case),
@@ -636,6 +654,21 @@ class BundleTest(unittest.TestCase):
                             " 66 deep",
                         )
                     save(self.run_, self.path)
+        # A query id sits three levels inside a bundle, so 63 more levels
+        # reach the limit of 66, and 64 more levels pass it.
+        for depth, problem in (
+            (MAX_DEPTH - 1, "^malformed output: query_id must be a plain str"),
+            (MAX_DEPTH, "^not a run bundle: it nests lists or objects more than 66"),
+        ):
+            bundle = json.loads(self.path.read_text())
+            bundle["outputs"][0]["query_id"] = nested(depth)
+            self.path.write_text(json.dumps(bundle))
+            with (
+                self.subTest(depth=depth),
+                self.assertRaisesRegex(RecordError, problem),
+            ):
+                load(self.path)
+            save(self.run_, self.path)
 
     def test_parse_refuses_a_value_that_python_cannot_print(self):
         # load() reads only what JSON can hold. parse() takes any dict.
@@ -1890,6 +1923,40 @@ class ModuleBoundaryTest(unittest.TestCase):
 
     def test_module_parses_as_python_3_10(self):
         ast.parse(self.SOURCE, feature_version=(3, 10))
+
+    def test_an_artifact_that_holds_itself_twice_is_refused_at_once(self):
+        # Without a bound, each level of such a value is twice as large as
+        # the level before it. The check runs in another process with a
+        # memory limit, so that a regression fails this test and nothing else.
+        code = (
+            "import repro_eval\n"
+            "try:\n"
+            "    import resource\n"
+            "    resource.setrlimit(resource.RLIMIT_AS, (2**30, 2**30))\n"
+            "except (ImportError, OSError, ValueError):\n"
+            "    pass\n"
+            "a_list, a_dict, config = [], {}, {'stages': []}\n"
+            "a_list.extend([a_list, a_list])\n"
+            "a_dict.update(x=a_dict, y=a_dict)\n"
+            "config['stages'].extend({'parent': config} for _ in range(8))\n"
+            "scoring = {'labels': {'q1': ['d1']}, 'evaluator': {'metric': 'hit', 'k': 1}}\n"
+            "outputs = (repro_eval.Output('q1', repro_eval.OK, ('d1',)),)\n"
+            "for value in (a_list, a_dict, config):\n"
+            "    try:\n"
+            "        repro_eval.Run('twice', {'index': value}, scoring, outputs)\n"
+            "    except repro_eval.RecordError as error:\n"
+            "        print(error)\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            cwd=ROOT / "examples",
+            check=False,
+            timeout=60,
+        )
+        refused = "twice: artifact nests lists or dicts more than 64 deep: index\n"
+        self.assertEqual((result.stdout, result.stderr), (refused * 3, ""))
 
     def test_checks_still_run_when_python_disables_assert(self):
         code = (
