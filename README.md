@@ -35,6 +35,8 @@ partial         Hit@1 (k=1)  19 / 20    0.526316 (10/19)      0.500000 (10/20)
 
 completed-query mean     = hits / completed queries
 attempted-query hit rate = hits / attempted queries (success-and-hit)
+rows as compared         = per-query output rows without elapsed_ms and request_id
+id overlap (n/m)         = n ids in both runs, of m ids in either run, at that stage
 
 [1/5] baseline: reference run
   verdict:            reference; every other run is compared with it
@@ -49,6 +51,9 @@ attempted-query hit rate = hits / attempted queries (success-and-hit)
   per-query delta:    mean +0.250000 over 20 pairs; up 5, same 15, down 0
   moved up:           q10, q11, q12, q13, q14
   moved down:         none
+  rows that differ:   20 of 20 as stored, 5 of 20 as compared
+  first divergence:   retrieve 0, rank 5, cut 0 (20 of 20 queries traced)
+  first at rank:      q10 (5/5), q11 (5/5), q12 (5/5), q13 (5/5), q14 (5/5)
 
 [3/5] confounded: ranking v2 and corpus revision 2
   verdict:            rejected
@@ -58,6 +63,10 @@ attempted-query hit rate = hits / attempted queries (success-and-hit)
   outputs:            changed (allowed: a declared system artifact changed)
   coverage:           20 / 20 completed; timeouts: none
   per-query delta:    withheld (comparison rejected)
+  rows that differ:   20 of 20 as stored, 8 of 20 as compared
+  first divergence:   retrieve 4, rank 4, cut 0 (20 of 20 queries traced)
+  first at retrieve:  q02 (4/6), q07 (4/6), q12 (4/6), q17 (4/6)
+  first at rank:      q10 (5/5), q11 (5/5), q13 (5/5), q14 (5/5)
 
 [4/5] rescore: baseline outputs scored with Hit@3
   verdict:            comparable
@@ -67,6 +76,8 @@ attempted-query hit rate = hits / attempted queries (success-and-hit)
   outputs:            identical to baseline
   coverage:           20 / 20 completed; timeouts: none
   per-query delta:    withheld (outputs are identical, so the system did not change)
+  rows that differ:   0 of 20 as stored, 0 of 20 as compared
+  first divergence:   retrieve 0, rank 0, cut 0 (20 of 20 queries traced)
 
 [5/5] partial: baseline rerun with a timeout on q19
   verdict:            rejected
@@ -74,8 +85,11 @@ attempted-query hit rate = hits / attempted queries (success-and-hit)
   changed artifacts:  none
   undeclared changes: none
   outputs:            changed (not allowed: no declared system artifact changed)
-  coverage:           19 / 20 completed; timeouts: q19
+  coverage:           19 / 20 completed; timeouts: q19 at rank
   per-query delta:    withheld (comparison rejected)
+  rows that differ:   20 of 20 as stored, 1 of 20 as compared
+  first divergence:   retrieve 0, rank 1, cut 0 (20 of 20 queries traced)
+  first at rank:      q19 (unknown)
 
 Tamper check: one label edited in a copy of baseline.json
   refused on load:    baseline: content does not match its manifest: labels
