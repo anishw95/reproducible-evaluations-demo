@@ -268,15 +268,20 @@ class RunChecksTest(unittest.TestCase):
             OrderedDict(rev=1),
             {"rev": [Name("r1")]},
             [{"nested": OrderedDict(rev=1)}],
+            {"rev": 1, "map": defaultdict(list)},
+            {"map": defaultdict(list), "rev": 1},
+            {"map": {1: "a", "1": "b"}},
+            {Name("rev"): 1},
+            # JSON writes these two names the same way and keeps one of them.
+            {"\ud800\udc00": 1, "\U00010000": 2},
         ):
             with (
-                self.subTest(value=value),
+                self.subTest(value=ascii(value)),
                 self.assertRaisesRegex(RecordError, "not plain JSON data: index"),
             ):
                 tiny_run(index=value)
-        self.assertEqual(
-            tiny_run(index={"rev": [1, 1.0, True, None, "r1"]}).name, "tiny"
-        )
+        for value in ({"rev": [1, 1.0, True, None, "r1"]}, {"rev": {}, "ids": []}):
+            self.assertEqual(tiny_run(index=value).system["index"], value)
 
     def test_an_artifact_that_is_nested_too_deeply_raises_only_a_record_error(self):
         def nested(depth):
@@ -324,6 +329,21 @@ class RunChecksTest(unittest.TestCase):
     def test_errors_name_the_run(self):
         with self.assertRaisesRegex(RecordError, "^nightly: "):
             tiny_run(name="nightly", outputs=OUTPUTS[:2])
+
+    def test_a_subclass_of_stage_or_of_output_is_refused(self):
+        # A bundle reads back as a plain Stage and a plain Output. Neither
+        # equals an instance of a subclass, so the run would not load back equal.
+        class OtherStage(Stage):
+            pass
+
+        class OtherOutput(Output):
+            pass
+
+        with self.assertRaisesRegex(RecordError, "trace must be a tuple of Stage"):
+            Output("q1", OK, ("d1",), (OtherStage(RETRIEVE, OK, {}),))
+        outputs = (OtherOutput("q1", OK, ("d1", "d8", "d9")), *OUTPUTS[1:])
+        with self.assertRaisesRegex(RecordError, "tuple of Output"):
+            Run("bad", tiny_run().system, tiny_run().scoring, outputs)
 
     def test_outputs_are_a_tuple_of_output(self):
         # A generator would be empty after the checks read it once.
@@ -980,6 +1000,35 @@ class TraceContractTest(unittest.TestCase):
             RecordError, "^retrieve: attributes must be a dict, not \\['ids'\\]$"
         ):
             Stage(RETRIEVE, OK, [IDS])
+        # save() cannot write a defaultdict on Python 3.10.
+        with self.assertRaisesRegex(
+            RecordError, "^retrieve: attributes must be a dict"
+        ):
+            Stage(RETRIEVE, OK, defaultdict(list, {IDS: ["d1"]}))
+
+    def test_a_stage_name_or_a_status_that_is_not_a_plain_string_is_refused(self):
+        # Each value equals a name in the contract. JSON would read it back
+        # as a plain string, so the run would not load back equal.
+        class Name(str):
+            pass
+
+        for arguments in ((Name(RETRIEVE), OK, {}), (RETRIEVE, Name(OK), {})):
+            with self.subTest(arguments=arguments), self.assertRaises(RecordError):
+                Stage(*arguments)
+        with self.assertRaisesRegex(RecordError, "status must be one of ok, timeout"):
+            Output("q1", Name(OK), ("d1",))
+
+    def test_an_attribute_name_that_is_not_a_plain_string_is_refused(self):
+        # This name equals "ids", and it is still not the name in the contract.
+        class Name(str):
+            pass
+
+        for value in (["d1"], {1, 2}, float("nan")):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(RecordError, "^retrieve: attribute is not in"),
+            ):
+                Stage(RETRIEVE, OK, {Name("ids"): value})
 
     def test_a_stage_outside_the_contract_is_refused_with_the_stages_it_has(self):
         with self.assertRaisesRegex(

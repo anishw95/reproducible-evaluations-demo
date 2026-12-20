@@ -129,12 +129,12 @@ class Stage:
     attributes: dict[str, Any]
 
     def __post_init__(self) -> None:
-        if self.name not in STAGES:
+        if type(self.name) is not str or self.name not in STAGES:
             raise RecordError(
                 f"stage {self.name!r} is not in the trace contract."
                 f" STAGES has: {', '.join(STAGES)}"
             )
-        if self.status not in STATUSES:
+        if type(self.status) is not str or self.status not in STATUSES:
             raise RecordError(
                 f"{self.name}: status must be one of {', '.join(STATUSES)},"
                 f" not {self.status!r}"
@@ -143,7 +143,11 @@ class Stage:
             raise RecordError(
                 f"{self.name}: attributes must be a dict, not {self.attributes!r}"
             )
-        if unknown := {str(name) for name in self.attributes if name not in ATTRIBUTES}:
+        if unknown := {
+            str(name)
+            for name in self.attributes
+            if type(name) is not str or name not in ATTRIBUTES
+        }:
             raise RecordError(
                 f"{self.name}: attribute is not in the trace contract: {_names(unknown)}."
                 f" ATTRIBUTES has: {', '.join(ATTRIBUTES)}"
@@ -191,7 +195,7 @@ class Output:
     def _shape_problem(self) -> str | None:
         if type(self.query_id) is not str:
             return "query_id must be a string"
-        if self.status not in STATUSES:
+        if type(self.status) is not str or self.status not in STATUSES:
             return f"status must be one of {', '.join(STATUSES)}"
         if type(self.results) is not tuple or any(
             type(result) is not str for result in self.results
@@ -681,19 +685,20 @@ def _not_json(artifacts: dict[Any, Any]) -> set[str]:
 
 
 def _same(read: Any, written: Any) -> bool:
-    """Say whether two values are equal and have the same type at every level.
+    """Say whether JSON read a value back with the same type at every level.
 
     A defaultdict equals the dict that JSON reads back, and a subclass of str
-    equals the plain string. JSON reads neither value back unchanged.
+    equals the plain string. JSON reads neither value back unchanged. JSON
+    keeps the length of a list, so the function does not compare lengths.
     """
     if type(read) is not type(written):
         return False
     if type(read) is dict:
         return read.keys() == written.keys() and all(
-            _same(read[key], written[key]) for key in read
+            type(key) is str and _same(read[key], written[key]) for key in written
         )
     if type(read) is list:
-        return len(read) == len(written) and all(map(_same, read, written))
+        return all(map(_same, read, written))
     return read == written
 
 
