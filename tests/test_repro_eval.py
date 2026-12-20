@@ -277,6 +277,8 @@ class RunChecksTest(unittest.TestCase):
             {Name("rev"): 1},
             # JSON writes these two names the same way and keeps one of them.
             {"\ud800\udc00": 1, "\U00010000": 2},
+            # JSON reads this name back as another string.
+            {"\ud800\udc00": 1},
         ):
             with (
                 self.subTest(value=ascii(value)),
@@ -782,6 +784,7 @@ class BundleTest(unittest.TestCase):
             lambda b: b.update(manifest=["system"]),
             lambda b: b["manifest"].update(extra="field"),
             lambda b: b["manifest"].pop("rows"),
+            lambda b: b["manifest"].pop("seal"),
             lambda b: b["manifest"].update(system=["ranking"]),
             lambda b: b["manifest"].update(scoring="labels"),
         ):
@@ -850,7 +853,8 @@ class BundleTest(unittest.TestCase):
     def test_an_edit_to_the_entries_of_the_manifest_needs_a_new_seal(self):
         # Each edit changes the content and the manifest together, and every
         # digest of an artifact stays valid. Only the seal no longer matches.
-        other = tiny_run(ranking="r2")
+        other = tiny_run(ranking="r2", labels={**LABELS, "q1": ["d9"]})
+        judged = replace(self.run_, scoring={**self.run_.scoring, "judge": "j1"})
 
         def remove(bundle):
             del bundle["system"]["corpus"]
@@ -870,12 +874,33 @@ class BundleTest(unittest.TestCase):
             bundle["system"]["ranking"] = other.system["ranking"]
             bundle["manifest"]["system"]["ranking"] = other.manifest.system["ranking"]
 
+        def transplant_labels(bundle):
+            bundle["scoring"]["labels"] = other.scoring["labels"]
+            bundle["manifest"]["scoring"]["labels"] = other.manifest.scoring["labels"]
+
+        def remove_from_scoring(bundle):
+            del bundle["scoring"]["judge"]
+            del bundle["manifest"]["scoring"]["judge"]
+
         def reseal(bundle):
             bundle["manifest"]["seal"] = "0" * 64
 
-        for change in (remove, move, rename, transplant, reseal):
+        def seal_of_another_type(bundle):
+            bundle["manifest"]["seal"] = 5
+
+        changes = (
+            remove,
+            move,
+            rename,
+            transplant,
+            transplant_labels,
+            remove_from_scoring,
+            reseal,
+            seal_of_another_type,
+        )
+        for change in changes:
             with self.subTest(change=change.__name__):
-                save(self.run_, self.path)
+                save(judged, self.path)
                 self.edit(change)
                 with self.assertRaisesRegex(
                     RecordError, "^tiny: .* its manifest: seal$"
@@ -1355,6 +1380,8 @@ class TraceContractTest(unittest.TestCase):
             Stage(RANK, OK, {SCORES: "high", IDS: "d1", REQUEST_ID: 7})
         with self.assertRaisesRegex(RecordError, "^rank: the value of ids does not"):
             Stage(RANK, OK, {IDS: "d1", SCORES: "high", REQUEST_ID: 7})
+        with self.assertRaisesRegex(RecordError, "^rank: the value of request_id"):
+            Stage(RANK, OK, {REQUEST_ID: 7, IDS: "d1", SCORES: "high"})
 
 
 class TraceChecksTest(unittest.TestCase):
