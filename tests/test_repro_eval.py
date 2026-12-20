@@ -1269,6 +1269,7 @@ class TraceContractTest(unittest.TestCase):
             Stage(RETRIEVE, OK, {7: ["d1"]})
 
     def test_a_value_of_the_wrong_shape_is_refused_by_name(self):
+        # Each value is plain JSON data and has the wrong shape.
         wrong = {
             IDS: ("d1", [1], None, {"d1": 1}),
             SCORES: (0.9, ["0.9"], [True]),
@@ -1294,9 +1295,9 @@ class TraceContractTest(unittest.TestCase):
                     Stage(RANK, OK, {name: value})
 
     def test_a_value_that_json_cannot_write_is_refused_as_not_plain_json(self):
-        # Each value has the shape that its attribute holds, or has that shape
-        # after JSON has read it back. JSON cannot write it, or reads it back
-        # as another value or another type.
+        # JSON cannot write each value, or reads it back as another value or
+        # another type. Some values have the shape that their attribute holds,
+        # and some do not. All of them get the same message.
         class Score(float):
             """Stands for the number type of a numeric library."""
 
@@ -1309,10 +1310,12 @@ class TraceContractTest(unittest.TestCase):
                 [float("inf")],
                 [Score(0.9), Score(0.8)],
                 (0.9, 0.8),
+                (0.9, float("nan")),
+                {0.9},
             ),
-            ELAPSED_MS: (float("nan"), float("-inf"), Score(5.0)),
-            IDS: (["\ud800\udc00"], ("d1",), [Text("d1")]),
-            REQUEST_ID: ("\ud800\udc00", Text("run-a")),
+            ELAPSED_MS: (float("nan"), float("-inf"), Score(5.0), {5}, object()),
+            IDS: (["\ud800\udc00"], ("d1",), [Text("d1")], {"d1"}, {1: "d1"}),
+            REQUEST_ID: ("\ud800\udc00", Text("run-a"), {"run-a"}, b"run-a"),
         }
         for name, values in unwritable.items():
             for value in values:

@@ -123,8 +123,9 @@ class Stage:
     """What one pipeline stage recorded for one query.
 
     name is one of STAGES and status is OK or TIMEOUT. attributes maps names
-    from ATTRIBUTES to values. A value is what its Attribute accepts, or the
-    marker that cap() leaves in place of a value over the size limit.
+    from ATTRIBUTES to values. Every value is plain JSON data. A value is
+    what its Attribute accepts, or the marker that cap() leaves in place of
+    a value over the size limit.
 
     A Stage keeps the dict that you pass to it. Treat a Stage as read-only.
     """
@@ -164,19 +165,14 @@ class Stage:
             )
         unwritable = _not_json(self.attributes)
         for name, value in self.attributes.items():
-            entry = ATTRIBUTES[name]
-            # A tuple of ids or a float of another library has the right
-            # shape only after JSON has read it back.
-            if name in unwritable and (
-                entry.accepts(value) or entry.accepts(_read_back(value))
-            ):
+            if name in unwritable:
                 raise RecordError(
                     f"{self.name}: the value of {name} is not plain JSON data"
                 )
-            if name in unwritable or not (_is_marker(value) or entry.accepts(value)):
+            if not (_is_marker(value) or ATTRIBUTES[name].accepts(value)):
                 raise RecordError(
                     f"{self.name}: the value of {name} does not fit the trace"
-                    f" contract. {name} holds: {entry.holds}"
+                    f" contract. {name} holds: {ATTRIBUTES[name].holds}"
                 )
 
 
@@ -786,11 +782,3 @@ def _show(value: Any) -> str:
 
 def _not_plain_str(value: Any) -> str:
     return f"must be a plain str, not {type(value).__name__}: {_show(value)}"
-
-
-def _read_back(value: Any) -> Any:
-    """Return a value as JSON reads it back, or None if JSON cannot write it."""
-    try:
-        return json.loads(json.dumps(value, allow_nan=False))
-    except (TypeError, ValueError, RecursionError):
-        return None

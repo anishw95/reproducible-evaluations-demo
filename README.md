@@ -182,7 +182,7 @@ A stage can record these attributes:
 | `elapsed_ms` | A number. The time that the stage took, in milliseconds. A rerun measures it again. | No |
 | `request_id` | A string. The id of the request. Every execution assigns a new one. | No |
 
-A rerun of the same system must repeat every compared attribute. Keep the set of attributes that are not compared small, because a comparison cannot detect a change in an attribute that it leaves out. `tests/test_repro_eval.py` fails if that set changes, and `tests/test_evaluation_runs.py` fails if this table differs from the code. When a value has the wrong shape, the error quotes the **Holds** text of its attribute.
+A rerun of the same system must repeat every compared attribute. Keep the set of attributes that are not compared small, because a comparison cannot detect a change in an attribute that it leaves out. `tests/test_repro_eval.py` fails if that set changes, and `tests/test_evaluation_runs.py` fails if this table differs from the code. The value of every attribute must be plain JSON data. JSON must write the value and read it back unchanged, with the same type. Otherwise, the error says that the value is not plain JSON data. Examples of such values are a score of NaN, a set, and a tuple of ids. When a value is plain JSON data and has the wrong shape, the error quotes the **Holds** text of its attribute.
 
 ## Use the module on your own runs
 
