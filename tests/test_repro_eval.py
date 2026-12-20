@@ -265,8 +265,9 @@ class RunChecksTest(unittest.TestCase):
             ):
                 Run("bad", tiny_run().system, tiny_run().scoring, outputs)
         rows = tuple({"query_id": o.query_id, "results": o.results} for o in OUTPUTS)
-        with self.assertRaisesRegex(RecordError, "tuple of Output"):
-            Run("bad", tiny_run().system, tiny_run().scoring, rows)
+        for outputs in (rows, (*OUTPUTS[:2], rows[2]), (*OUTPUTS, None)):
+            with self.assertRaisesRegex(RecordError, "tuple of Output"):
+                Run("bad", tiny_run().system, tiny_run().scoring, outputs)
 
     def test_the_name_of_a_run_is_a_string(self):
         for name in (None, 7, ("a", "b"), {"a"}, ["a"]):
@@ -410,10 +411,12 @@ class BundleTest(unittest.TestCase):
 
     def test_an_edited_name_is_refused(self):
         self.edit(lambda b: b.update(name="other"))
-        self.assert_refused("name")
+        with self.assertRaisesRegex(RecordError, "^other: .* its manifest: name$"):
+            load(self.path)
         save(self.run_, self.path)
         self.edit(lambda b: b["manifest"].update(name="other"))
-        self.assert_refused("name")
+        with self.assertRaisesRegex(RecordError, "^tiny: .* its manifest: name$"):
+            load(self.path)
 
     def test_a_field_that_the_module_does_not_write_is_refused(self):
         for change in (
@@ -741,10 +744,10 @@ class CompareTest(unittest.TestCase):
         names = [f"s{n}" for n in range(8)]
         before = tiny_run(**dict.fromkeys(names, 1))
         after = tiny_run(**dict.fromkeys(names, 2))
-        verdict = compare(before, after, reversed(names[:4]))
-        self.assertEqual(verdict.declared, tuple(names[:4]))
+        verdict = compare(before, after, reversed(names))
+        self.assertEqual(verdict.declared, tuple(names))
         self.assertEqual(verdict.changed, tuple(names))
-        self.assertEqual(verdict.undeclared, tuple(names[4:]))
+        self.assertEqual(compare(before, after, []).undeclared, tuple(names))
 
 
 class SummarizeTest(unittest.TestCase):
