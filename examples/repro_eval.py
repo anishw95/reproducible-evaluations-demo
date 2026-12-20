@@ -89,9 +89,9 @@ class Attribute:
 
 
 # The trace contract. A trace uses these stage names, in this order, and only
-# these attribute names. Renaming a stage or an attribute, or changing
-# "compared", changes what every later comparison means, so review such an
-# edit like a schema change.
+# these attribute names. If you rename a stage or an attribute, or change
+# "compared", every later comparison has another meaning. Review such an edit
+# like a schema change.
 STAGES = (RETRIEVE, RANK, CUT)
 ATTRIBUTES = {
     IDS: Attribute(

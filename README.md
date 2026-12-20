@@ -294,7 +294,7 @@ Keep `IDS` in the contract. The module reads it to check the results of a query 
 
 ## Cap large trace values
 
-A stage that returns thousands of ids makes a large trace. `cap(run, max_bytes)` returns a copy of a run in which a marker replaces each trace value that is larger than `max_bytes` and larger than the marker. The marker keeps the size of the value and its SHA-256 digest. In this example, two stages return 40 ids. The example makes a copy of the run with a cap of 256 bytes, and compares the copy with a run that returns the same ids in the opposite order:
+A stage that returns thousands of ids makes a large trace. `cap(run, max_bytes)` returns a copy of a run. In the copy, a marker replaces each trace value that is larger than `max_bytes` and larger than the marker. The marker keeps the size of the value and its SHA-256 digest. In this example, two stages return 40 ids. The example makes a copy of the run with a cap of 256 bytes, and compares the copy with a run that returns the same ids in the opposite order:
 
 ```python
 from repro_eval import CUT, IDS, OK, RANK, RETRIEVE
