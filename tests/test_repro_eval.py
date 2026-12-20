@@ -13,24 +13,38 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "examples"))
 
 from repro_eval import (  # noqa: E402
+    ATTRIBUTES,
+    CUT,
+    ELAPSED_MS,
+    IDS,
     OK,
+    RANK,
+    REQUEST_ID,
+    RETRIEVE,
+    SCORES,
+    STAGES,
     TIMEOUT,
+    Divergence,
     Output,
     RecordError,
     Run,
+    Stage,
+    cap,
     compare,
     digest,
     load,
+    normalize,
     paired_deltas,
     parse,
     save,
+    stage_diff,
     summarize,
 )
 
@@ -58,6 +72,53 @@ def with_output(run, index, **changes):
     outputs = list(run.outputs)
     outputs[index] = replace(outputs[index], **changes)
     return replace(run, outputs=tuple(outputs))
+
+
+def stage(name, ids, scores=None, status=OK, request="run-a", elapsed=5):
+    """Build one stage record. Pass ids=None for a stage that returned nothing."""
+    attributes = {REQUEST_ID: request, ELAPSED_MS: elapsed}
+    if ids is not None:
+        attributes[IDS] = list(ids)
+        attributes[SCORES] = [0.9, 0.8, 0.7, 0.6, 0.5][: len(ids)]
+    if scores is not None:
+        attributes[SCORES] = list(scores)
+    return Stage(name, status, attributes)
+
+
+def traced(output, request="run-a", elapsed=5):
+    """Give a completed output a trace of every stage that ends in its results."""
+    pool = (*output.results, "d6", "d7")
+    trace = (
+        stage(RETRIEVE, sorted(pool), request=request, elapsed=elapsed),
+        stage(RANK, pool, request=request, elapsed=elapsed),
+        stage(CUT, output.results, request=request, elapsed=elapsed),
+    )
+    return replace(output, trace=trace)
+
+
+def traced_run(name="traced", request="run-a", elapsed=5, **changes):
+    outputs = tuple(traced(output, request, elapsed) for output in OUTPUTS)
+    return tiny_run(name, outputs=outputs, **changes)
+
+
+def with_stage(run, query, position, **changes):
+    """Change one stage of one query, and keep the rest of the trace."""
+    trace = list(run.outputs[query].trace)
+    trace[position] = replace(trace[position], **changes)
+    return with_output(run, query, trace=tuple(trace))
+
+
+def with_attribute(run, query, position, name, value):
+    attributes = {**run.outputs[query].trace[position].attributes, name: value}
+    return with_stage(run, query, position, attributes=attributes)
+
+
+def timed_out_at(run, query, position, request="run-a"):
+    """Make one query time out at the stage in the given position."""
+    trace = run.outputs[query].trace[:position] + (
+        stage(STAGES[position], None, status=TIMEOUT, request=request, elapsed=500),
+    )
+    return with_output(run, query, status=TIMEOUT, results=(), trace=trace)
 
 
 class DigestTest(unittest.TestCase):
@@ -214,13 +275,15 @@ class RunChecksTest(unittest.TestCase):
 
 
 class ManifestTest(unittest.TestCase):
-    def test_manifest_has_one_digest_per_artifact_and_one_for_outputs(self):
+    def test_manifest_has_one_digest_per_artifact_and_two_for_the_outputs(self):
         manifest = tiny_run().manifest
         self.assertEqual(set(manifest.system), {"corpus", "ranking"})
         self.assertEqual(set(manifest.scoring), {"labels", "evaluator"})
         self.assertEqual(manifest.system["ranking"], digest("r1"))
         self.assertEqual(manifest.scoring["labels"], digest(LABELS))
         self.assertRegex(manifest.outputs, "^[0-9a-f]{64}$")
+        self.assertRegex(manifest.rows, "^[0-9a-f]{64}$")
+        self.assertNotEqual(manifest.outputs, manifest.rows)
 
     def test_equal_runs_have_equal_manifests(self):
         self.assertEqual(tiny_run().manifest, tiny_run().manifest)
@@ -309,7 +372,7 @@ class BundleTest(unittest.TestCase):
             set(bundle), {"name", "system", "scoring", "outputs", "manifest"}
         )
         self.assertEqual(
-            set(bundle["manifest"]), {"name", "system", "scoring", "outputs"}
+            set(bundle["manifest"]), {"name", "system", "scoring", "outputs", "rows"}
         )
         self.assertEqual(bundle["manifest"]["name"], bundle["name"])
 
@@ -337,9 +400,13 @@ class BundleTest(unittest.TestCase):
     def test_an_edited_manifest_digest_is_refused(self):
         self.edit(lambda b: b["manifest"]["system"].update(ranking=digest("r2")))
         self.assert_refused("ranking")
-        save(self.run_, self.path)
-        self.edit(lambda b: b["manifest"].update(outputs=digest([])))
-        self.assert_refused("outputs")
+        for name in ("outputs", "rows"):
+            with self.subTest(digest=name):
+                save(self.run_, self.path)
+                bundle = json.loads(self.path.read_text())
+                bundle["manifest"][name] = digest([])
+                self.path.write_text(json.dumps(bundle))
+                self.assert_refused("outputs")
 
     def test_an_edited_name_is_refused(self):
         self.edit(lambda b: b.update(name="other"))
@@ -352,10 +419,11 @@ class BundleTest(unittest.TestCase):
         for change in (
             lambda b: b.update(reviewed_by="nobody"),
             lambda b: b["outputs"][0].update(note="edited"),
+            lambda b: b["outputs"][0]["trace"][0].update(note="edited"),
             lambda b: b["manifest"].update(note="edited"),
         ):
             with self.subTest(change=change):
-                save(self.run_, self.path)
+                save(traced_run(), self.path)
                 self.edit(change)
                 with self.assertRaisesRegex(RecordError, "not a run bundle"):
                     load(self.path)
@@ -365,6 +433,7 @@ class BundleTest(unittest.TestCase):
         # for the results ["d1", ...] if the type were not checked.
         for change in (
             lambda b: b["outputs"][0].update(results=dict.fromkeys(OUTPUTS[0].results)),
+            lambda b: b["outputs"][0].update(trace={}),
             lambda b: b.update(outputs={"q1": b["outputs"][0]}),
             lambda b: b["outputs"].__setitem__(0, list(b["outputs"][0])),
         ):
@@ -418,14 +487,63 @@ class BundleTest(unittest.TestCase):
         with self.assertRaisesRegex(RecordError, "q3"):
             load(self.path)
 
+    def test_a_traced_run_reads_back_equal(self):
+        run = timed_out_at(traced_run(), 2, 1)
+        save(run, self.path)
+        self.assertEqual(load(self.path), run)
+        row = json.loads(self.path.read_text())["outputs"][0]
+        self.assertEqual(set(row), {"query_id", "status", "results", "trace"})
+        self.assertEqual(
+            [stage_["name"] for stage_ in row["trace"]], ["retrieve", "rank", "cut"]
+        )
+        self.assertEqual(set(row["trace"][0]), {"name", "status", "attributes"})
+
+    def test_an_edit_to_any_part_of_a_trace_is_refused(self):
+        def attributes(bundle, position):
+            return bundle["outputs"][0]["trace"][position]["attributes"]
+
+        edits = {
+            "a compared value": lambda b: attributes(b, 0).update(scores=[0.9]),
+            "a timing": lambda b: attributes(b, 1).update(elapsed_ms=1),
+            "a request id": lambda b: attributes(b, 2).update(request_id="run-z"),
+            "a removed value": lambda b: attributes(b, 0).pop("scores"),
+            "a removed timing": lambda b: attributes(b, 0).pop("elapsed_ms"),
+            "a removed trace": lambda b: b["outputs"][0].update(trace=[]),
+        }
+        for label, change in edits.items():
+            with self.subTest(edit=label):
+                save(traced_run(), self.path)
+                self.edit(change)
+                self.assert_refused("outputs")
+
+    def test_a_trace_that_contradicts_its_results_is_refused_even_when_the_manifest_is_rewritten(
+        self,
+    ):
+        def change(bundle):
+            cut = bundle["outputs"][0]["trace"][2]
+            cut["attributes"]["ids"] = ["d9", "d8", "d1"]
+            bundle["manifest"].update(outputs=digest("any"), rows=digest("any"))
+
+        save(traced_run(), self.path)
+        self.edit(change)
+        with self.assertRaisesRegex(RecordError, "^q1: .* not the results$"):
+            load(self.path)
+
     def test_a_malformed_bundle_is_refused(self):
         for change in (
             lambda b: b.pop("manifest"),
             lambda b: b.pop("outputs"),
             lambda b: b["outputs"][0].pop("status"),
+            lambda b: b["outputs"][0].pop("trace"),
+            lambda b: b["outputs"][0].update(trace=["retrieve"]),
+            lambda b: b["outputs"][0].update(trace=[{"name": "retrieve"}]),
+            lambda b: b["outputs"][0].update(
+                trace=[{"name": "retrieve", "status": "ok", "attributes": {}, "x": 1}]
+            ),
             lambda b: b.update(outputs="q1"),
             lambda b: b.update(manifest=["system"]),
             lambda b: b["manifest"].update(extra="field"),
+            lambda b: b["manifest"].pop("rows"),
             lambda b: b["manifest"].update(system=["ranking"]),
             lambda b: b["manifest"].update(scoring="labels"),
         ):
@@ -440,6 +558,9 @@ class BundleTest(unittest.TestCase):
             lambda b: b.update(system=["ranking"]),
             lambda b: b["outputs"][0].update(results="d1"),
             lambda b: b["outputs"][0].update(status="skipped"),
+            lambda b: b["outputs"][0].update(
+                trace=[{"name": "rerank", "status": "ok", "attributes": {}}]
+            ),
             lambda b: b["scoring"]["labels"].update(q1="d1"),
         ):
             with self.subTest(change=change):
@@ -701,8 +822,625 @@ class PairedDeltasTest(unittest.TestCase):
             paired_deltas(summarize(tiny_run(k=1)), summarize(tiny_run(k=3)))
 
 
+class TraceContractTest(unittest.TestCase):
+    def test_contract_names_the_stages_in_pipeline_order(self):
+        self.assertEqual(STAGES, ("retrieve", "rank", "cut"))
+        self.assertEqual((RETRIEVE, RANK, CUT), STAGES)
+
+    def test_contract_says_for_each_attribute_whether_runs_are_compared_on_it(self):
+        # An attribute that is not compared can change without notice, so this
+        # list changes only together with this test.
+        self.assertEqual(
+            [(name, attribute.compared) for name, attribute in ATTRIBUTES.items()],
+            [
+                ("ids", True),
+                ("scores", True),
+                ("elapsed_ms", False),
+                ("request_id", False),
+            ],
+        )
+        self.assertEqual((IDS, SCORES, ELAPSED_MS, REQUEST_ID), tuple(ATTRIBUTES))
+
+    def test_a_stage_may_record_any_subset_of_the_attributes(self):
+        self.assertEqual(Stage(RETRIEVE, OK, {}).attributes, {})
+        self.assertEqual(Stage(RANK, TIMEOUT, {ELAPSED_MS: 500}).status, TIMEOUT)
+        self.assertEqual(Stage(CUT, OK, {SCORES: [1, 0.5]}).name, CUT)
+
+    def test_a_stage_name_or_status_outside_the_contract_is_refused(self):
+        for arguments in (
+            ("rerank", OK, {}),
+            (RETRIEVE, "skipped", {}),
+            (RETRIEVE, OK, [IDS]),
+            (RETRIEVE, OK, None),
+            (["retrieve"], OK, {}),
+        ):
+            with self.subTest(arguments=arguments), self.assertRaises(RecordError):
+                Stage(*arguments)
+
+    def test_a_stage_outside_the_contract_is_refused_with_the_stages_it_has(self):
+        with self.assertRaisesRegex(
+            RecordError, "^stage 'rerank' is .* STAGES has: retrieve, rank, cut$"
+        ):
+            Stage("rerank", OK, {})
+
+    def test_an_attribute_outside_the_contract_is_refused_with_the_names_it_has(self):
+        has = "ATTRIBUTES has: ids, scores, elapsed_ms, request_id$"
+        with self.assertRaisesRegex(RecordError, f"^retrieve: .*: candidates\\. {has}"):
+            Stage(RETRIEVE, OK, {IDS: ["d1"], "candidates": ["d1"]})
+        with self.assertRaisesRegex(RecordError, f"^retrieve: .*: 7\\. {has}"):
+            Stage(RETRIEVE, OK, {7: ["d1"]})
+
+    def test_a_value_of_the_wrong_shape_is_refused_by_name(self):
+        wrong = {
+            IDS: ("d1", [1], ("d1",), None, {"d1": 1}),
+            SCORES: (0.9, ["0.9"], [True], [float("nan")], [float("inf")]),
+            ELAPSED_MS: ("5", True, None, [5], float("nan")),
+            REQUEST_ID: (7, None, ["run-a"]),
+        }
+        for name, values in wrong.items():
+            for value in values:
+                problem = f"^rank: .*: {name}$"
+                with (
+                    self.subTest(name=name, value=value),
+                    self.assertRaisesRegex(RecordError, problem),
+                ):
+                    Stage(RANK, OK, {name: value})
+
+
+class TraceChecksTest(unittest.TestCase):
+    def setUp(self):
+        self.output = traced(OUTPUTS[0])
+        self.retrieve, self.rank, self.cut = self.output.trace
+
+    def refused(self, problem, **changes):
+        with self.assertRaisesRegex(RecordError, problem):
+            replace(self.output, **changes)
+
+    def test_an_output_needs_no_trace(self):
+        self.assertEqual(OUTPUTS[0].trace, ())
+        self.assertEqual(Output("q1", TIMEOUT, ()).trace, ())
+
+    def test_a_trace_of_every_stage_that_ends_in_the_results_is_accepted(self):
+        trace = (
+            Stage(RETRIEVE, OK, {IDS: ["d8", "d1", "d9", "d6"]}),
+            Stage(RANK, OK, {IDS: ["d1", "d8", "d9", "d6"], SCORES: [4, 3, 2, 1]}),
+            Stage(CUT, OK, {IDS: ["d1", "d8"], ELAPSED_MS: 0.5}),
+        )
+        output = Output("q1", OK, ("d1", "d8"), trace)
+        self.assertEqual(output.trace, trace)
+
+    def test_stages_follow_the_contract_order_from_the_first_stage(self):
+        for trace in (
+            (self.rank, self.retrieve, self.cut),
+            (self.retrieve, self.retrieve, self.rank, self.cut),
+            (self.rank, self.cut),
+            (self.retrieve, self.cut),
+            (self.retrieve, self.rank, self.cut, self.cut),
+        ):
+            with self.subTest(names=[s.name for s in trace]):
+                self.refused("stage order retrieve, rank, cut", trace=trace)
+
+    def test_only_the_last_stage_may_fail(self):
+        failed = replace(self.retrieve, status=TIMEOUT)
+        self.refused("only the last stage", trace=(failed, self.rank, self.cut))
+        self.refused(
+            "only the last stage",
+            status=TIMEOUT,
+            results=(),
+            trace=(failed, replace(self.rank, status=TIMEOUT)),
+        )
+
+    def test_a_trace_ends_with_the_status_of_the_output(self):
+        failed = replace(self.cut, status=TIMEOUT)
+        self.refused("ends with timeout", trace=(self.retrieve, self.rank, failed))
+        self.refused("ends with ok", status=TIMEOUT, results=())
+        self.refused("ends with ok", status=TIMEOUT, results=(), trace=(self.retrieve,))
+
+    def test_a_completed_query_has_every_stage(self):
+        self.refused("every stage", trace=(self.retrieve, self.rank))
+        self.refused("every stage", trace=(self.retrieve,))
+
+    def test_the_last_stage_returns_the_results(self):
+        for ids in (["d1", "d8"], ["d8", "d1", "d9"], ["d1", "d8", "d9", "d6"], []):
+            with self.subTest(ids=ids):
+                cut = replace(self.cut, attributes={**self.cut.attributes, IDS: ids})
+                self.refused(
+                    "ids of the cut stage are not the results",
+                    trace=(self.retrieve, self.rank, cut),
+                )
+        without_ids = replace(self.cut, attributes={ELAPSED_MS: 5})
+        self.refused("not the results", trace=(self.retrieve, self.rank, without_ids))
+
+    def test_a_trace_recorded_for_another_query_is_refused(self):
+        self.refused("not the results", trace=traced(OUTPUTS[1]).trace)
+
+    def test_a_query_may_time_out_at_any_stage(self):
+        ok = {name: Stage(name, OK, {IDS: ["d1"]}) for name in STAGES}
+        failed = {name: Stage(name, TIMEOUT, {ELAPSED_MS: 500}) for name in STAGES}
+        for trace in (
+            (failed[RETRIEVE],),
+            (ok[RETRIEVE], failed[RANK]),
+            (ok[RETRIEVE], ok[RANK], failed[CUT]),
+        ):
+            with self.subTest(stage=trace[-1].name):
+                self.assertEqual(Output("q1", TIMEOUT, (), trace).trace, trace)
+
+    def test_a_trace_problem_names_the_query(self):
+        with self.assertRaisesRegex(RecordError, "^q1: "):
+            replace(self.output, trace=(self.retrieve, self.rank))
+
+    def test_a_trace_is_a_tuple_of_stages(self):
+        for trace in (list(self.output.trace), ({"name": RETRIEVE},), "retrieve", None):
+            with self.subTest(trace=trace), self.assertRaises(RecordError):
+                replace(self.output, trace=trace)
+
+
+class NormalizeTest(unittest.TestCase):
+    def setUp(self):
+        self.run_ = traced_run()
+
+    def test_a_rerun_with_new_request_ids_and_timings_has_the_same_outputs_digest(
+        self,
+    ):
+        rerun = traced_run(request="run-b", elapsed=9)
+        self.assertNotEqual(rerun.outputs, self.run_.outputs)
+        self.assertEqual(rerun.manifest.outputs, self.run_.manifest.outputs)
+        self.assertNotEqual(rerun.manifest.rows, self.run_.manifest.rows)
+        self.assertTrue(compare(self.run_, rerun, []).comparable)
+
+    def test_normalize_keeps_status_results_and_the_compared_attributes(self):
+        normal = normalize(self.run_.outputs[0])
+        self.assertEqual(set(normal), {"status", "results", "trace"})
+        self.assertEqual(
+            (normal["status"], normal["results"]), (OK, ["d1", "d8", "d9"])
+        )
+        self.assertEqual([s["name"] for s in normal["trace"]], list(STAGES))
+        for normal_stage in normal["trace"]:
+            self.assertEqual(set(normal_stage), {"name", "status", "attributes"})
+            self.assertEqual(normal_stage["status"], OK)
+            self.assertEqual(set(normal_stage["attributes"]), {IDS, SCORES})
+
+    def test_normalize_gives_each_compared_value_as_its_digest(self):
+        cut = normalize(self.run_.outputs[0])["trace"][2]
+        self.assertEqual(
+            cut["attributes"],
+            {IDS: digest(["d1", "d8", "d9"]), SCORES: digest([0.9, 0.8, 0.7])},
+        )
+
+    def test_an_output_without_a_trace_normalizes_to_an_empty_trace(self):
+        self.assertEqual(
+            normalize(Output("q1", TIMEOUT, ())),
+            {"status": TIMEOUT, "results": [], "trace": []},
+        )
+
+    def test_a_change_to_any_compared_value_changes_the_outputs_digest(self):
+        changes = {
+            "retrieve ids": (0, IDS, ["d1", "d5", "d7", "d8", "d9"]),
+            "retrieve scores": (0, SCORES, [0.9, 0.8, 0.7, 0.6, 0.4]),
+            "rank ids": (1, IDS, ["d8", "d1", "d9", "d6", "d7"]),
+            "rank scores": (1, SCORES, [0.9, 0.8, 0.7, 0.6, 0.4]),
+            "cut scores": (2, SCORES, [0.9, 0.8, 0.6]),
+        }
+        for label, (position, name, value) in changes.items():
+            with self.subTest(change=label):
+                changed = with_attribute(self.run_, 0, position, name, value)
+                self.assertNotEqual(
+                    changed.manifest.outputs, self.run_.manifest.outputs
+                )
+                self.assertFalse(compare(self.run_, changed, []).comparable)
+
+    def test_a_compared_value_that_is_missing_changes_the_outputs_digest(self):
+        attributes = {ELAPSED_MS: 5, REQUEST_ID: "run-a"}
+        changed = with_stage(self.run_, 0, 0, attributes=attributes)
+        self.assertNotEqual(changed.manifest.outputs, self.run_.manifest.outputs)
+
+    def test_a_change_to_an_attribute_that_is_not_compared_changes_only_the_rows_digest(
+        self,
+    ):
+        for name, value in ((ELAPSED_MS, 6), (REQUEST_ID, "run-b")):
+            with self.subTest(attribute=name):
+                changed = with_attribute(self.run_, 0, 1, name, value)
+                self.assertEqual(changed.manifest.outputs, self.run_.manifest.outputs)
+                self.assertNotEqual(changed.manifest.rows, self.run_.manifest.rows)
+                self.assertTrue(compare(self.run_, changed, []).comparable)
+
+    def test_a_change_in_scores_that_keeps_the_order_of_the_ids_is_detected(self):
+        # Scores look noisy, so they are the attribute that someone would
+        # want to leave out. This change is visible in no other attribute.
+        regressed = with_attribute(self.run_, 0, 1, SCORES, [0.9, 0.8, 0.7, 0.6, 0.1])
+        self.assertEqual(
+            regressed.outputs[0].trace[1].attributes[IDS],
+            self.run_.outputs[0].trace[1].attributes[IDS],
+        )
+        self.assertEqual(regressed.outputs[0].results, self.run_.outputs[0].results)
+        self.assertFalse(compare(self.run_, regressed, []).comparable)
+        self.assertEqual(
+            stage_diff(self.run_, regressed).diverged, {"q1": Divergence(RANK, (5, 5))}
+        )
+
+    def test_row_order_does_not_change_the_outputs_digest(self):
+        reordered = replace(self.run_, outputs=self.run_.outputs[::-1])
+        self.assertEqual(reordered.manifest.outputs, self.run_.manifest.outputs)
+        self.assertNotEqual(reordered.manifest.rows, self.run_.manifest.rows)
+        self.assertTrue(compare(self.run_, reordered, []).comparable)
+
+    def test_a_trace_is_part_of_the_output(self):
+        # The results are the same. One run recorded how it got them and the
+        # other did not, so a rerun check cannot call the outputs identical.
+        untraced = tiny_run()
+        self.assertEqual(
+            [output.results for output in untraced.outputs],
+            [output.results for output in self.run_.outputs],
+        )
+        self.assertNotEqual(untraced.manifest.outputs, self.run_.manifest.outputs)
+        self.assertFalse(compare(untraced, self.run_, []).comparable)
+
+
+class StageDiffTest(unittest.TestCase):
+    def setUp(self):
+        self.base = traced_run("base")
+        self.rerun = traced_run("rerun", request="run-b", elapsed=9)
+
+    def stage_(self, name, ids, scores=None):
+        return stage(name, ids, scores, request="run-b", elapsed=9)
+
+    def test_a_rerun_that_reproduces_every_stage_has_no_divergence(self):
+        diff = stage_diff(self.base, self.rerun)
+        self.assertEqual(diff.identical, ("q1", "q2", "q3"))
+        self.assertEqual((diff.diverged, diff.untraced, diff.unpaired), ({}, (), ()))
+        self.assertTrue(compare(self.base, self.rerun, []).outputs_identical)
+
+    def test_the_first_stage_that_differs_is_named_for_each_query(self):
+        # q1 gets another candidate at retrieve, and its rank stage differs too.
+        # q2 is reordered at rank. q3 has the same ranking and another cut.
+        q1, q2, q3 = self.rerun.outputs
+        candidate = replace(
+            self.rerun,
+            outputs=(
+                replace(
+                    q1,
+                    trace=(
+                        self.stage_(RETRIEVE, ["d1", "d5", "d7", "d8", "d9"]),
+                        self.stage_(RANK, ["d1", "d8", "d9", "d5", "d7"]),
+                        q1.trace[2],
+                    ),
+                ),
+                replace(
+                    q2,
+                    results=("d2", "d8", "d9"),
+                    trace=(
+                        q2.trace[0],
+                        self.stage_(RANK, ["d2", "d8", "d9", "d6", "d7"]),
+                        self.stage_(CUT, ["d2", "d8", "d9"]),
+                    ),
+                ),
+                replace(
+                    q3,
+                    results=("d8", "d9", "d6"),
+                    trace=(*q3.trace[:2], self.stage_(CUT, ["d8", "d9", "d6"])),
+                ),
+            ),
+        )
+        diff = stage_diff(self.base, candidate)
+        self.assertEqual(
+            diff.diverged,
+            {
+                "q1": Divergence(RETRIEVE, (4, 6)),
+                "q2": Divergence(RANK, (5, 5)),
+                "q3": Divergence(CUT, (2, 4)),
+            },
+        )
+        self.assertEqual(diff.identical, ())
+        self.assertFalse(compare(self.base, candidate, []).outputs_identical)
+
+    def test_a_change_in_scores_alone_is_a_divergence(self):
+        candidate = with_attribute(self.rerun, 1, 1, SCORES, [0.9, 0.8, 0.7, 0.6, 0.4])
+        diff = stage_diff(self.base, candidate)
+        self.assertEqual(diff.diverged, {"q2": Divergence(RANK, (5, 5))})
+        self.assertEqual(diff.identical, ("q1", "q3"))
+
+    def test_a_timeout_diverges_at_the_stage_that_failed_with_an_unknown_overlap(self):
+        for position, name in enumerate(STAGES):
+            with self.subTest(stage=name):
+                candidate = timed_out_at(self.rerun, 2, position, request="run-b")
+                diff = stage_diff(self.base, candidate)
+                self.assertEqual(diff.diverged, {"q3": Divergence(name, None)})
+                self.assertEqual(diff.identical, ("q1", "q2"))
+                reverse = stage_diff(candidate, self.base)
+                self.assertEqual(reverse.diverged, {"q3": Divergence(name, None)})
+
+    def test_two_runs_that_fail_at_the_same_stage_do_not_diverge(self):
+        baseline = timed_out_at(self.base, 2, 1)
+        candidate = timed_out_at(self.rerun, 2, 1, request="run-b")
+        self.assertEqual(stage_diff(baseline, candidate).identical, ("q1", "q2", "q3"))
+
+    def test_two_runs_that_fail_at_different_stages_diverge_at_the_earlier_one(self):
+        baseline = timed_out_at(self.base, 2, 2)
+        candidate = timed_out_at(self.rerun, 2, 1, request="run-b")
+        for before, after in ((baseline, candidate), (candidate, baseline)):
+            diff = stage_diff(before, after)
+            self.assertEqual(diff.diverged, {"q3": Divergence(RANK, None)})
+
+    def test_a_query_without_a_trace_is_untraced_not_identical(self):
+        # The results are equal in all three cases. Without a trace in both
+        # runs the diff has nothing to compare, and it says so.
+        untraced = tiny_run()
+        for baseline, candidate in (
+            (self.base, untraced),
+            (untraced, self.base),
+            (untraced, untraced),
+        ):
+            diff = stage_diff(baseline, candidate)
+            self.assertEqual(diff.untraced, ("q1", "q2", "q3"))
+            self.assertEqual((diff.identical, diff.diverged), ((), {}))
+        partly = with_output(self.rerun, 1, trace=())
+        diff = stage_diff(self.base, partly)
+        self.assertEqual((diff.identical, diff.untraced), (("q1", "q3"), ("q2",)))
+
+    def test_queries_are_matched_by_id_not_by_position(self):
+        reordered = replace(self.rerun, outputs=self.rerun.outputs[::-1])
+        diff = stage_diff(self.base, reordered)
+        self.assertEqual(diff.identical, ("q1", "q2", "q3"))
+        self.assertEqual(diff.diverged, {})
+
+    def test_a_query_that_only_one_run_has_is_unpaired(self):
+        q1, q2, q3 = self.rerun.outputs
+        other = tiny_run(
+            labels={"q1": ["d1"], "q2": ["d2"], "q4": ["d3"], "q0": ["d3"]},
+            outputs=(replace(q3, query_id="q4"), q2, q1, replace(q3, query_id="q0")),
+        )
+        diff = stage_diff(self.base, other)
+        self.assertEqual(diff.identical, ("q1", "q2"))
+        self.assertEqual(diff.unpaired, ("q3", "q4", "q0"))
+        self.assertEqual((diff.diverged, diff.untraced), ({}, ()))
+
+    def test_a_stage_that_failed_has_an_unknown_overlap_whatever_it_recorded(self):
+        # Both runs record the same ids at rank, and one of them times out.
+        q3 = self.rerun.outputs[2]
+        ranked = q3.trace[1].attributes
+        for recorded in (ranked, {**ranked, IDS: []}, {ELAPSED_MS: 500}):
+            with self.subTest(recorded=sorted(recorded)):
+                failed = Stage(RANK, TIMEOUT, recorded)
+                candidate = with_output(
+                    self.rerun,
+                    2,
+                    status=TIMEOUT,
+                    results=(),
+                    trace=(q3.trace[0], failed),
+                )
+                for before, after in ((self.base, candidate), (candidate, self.base)):
+                    diff = stage_diff(before, after)
+                    self.assertEqual(diff.diverged, {"q3": Divergence(RANK, None)})
+
+    def test_two_stages_that_returned_no_ids_share_zero_of_zero(self):
+        baseline = with_stage(self.base, 0, 0, attributes={IDS: [], SCORES: []})
+        candidate = with_stage(self.rerun, 0, 0, attributes={IDS: [], SCORES: [0.5]})
+        diff = stage_diff(baseline, candidate)
+        self.assertEqual(diff.diverged, {"q1": Divergence(RETRIEVE, (0, 0))})
+
+    def test_an_overlap_needs_the_ids_of_both_runs(self):
+        without_ids = with_stage(self.rerun, 0, 0, attributes={SCORES: [0.1]})
+        for baseline, candidate in ((self.base, without_ids), (without_ids, self.base)):
+            diff = stage_diff(baseline, candidate)
+            self.assertEqual(diff.diverged, {"q1": Divergence(RETRIEVE, None)})
+
+    def test_an_overlap_counts_each_id_once(self):
+        q1 = self.rerun.outputs[0]
+        for ids, overlap in (
+            (["x1", "x2"], (0, 7)),
+            (["d1", "d1", "x1"], (1, 6)),
+            (["d9", "d8", "d7", "d6", "d1"], (5, 5)),
+        ):
+            with self.subTest(ids=ids):
+                trace = (self.stage_(RETRIEVE, ids), *q1.trace[1:])
+                candidate = with_output(self.rerun, 0, trace=trace)
+                diff = stage_diff(self.base, candidate)
+                self.assertEqual(diff.diverged, {"q1": Divergence(RETRIEVE, overlap)})
+                # The counts are the same with the repeated id in the baseline.
+                reverse = stage_diff(candidate, self.base)
+                self.assertEqual(
+                    reverse.diverged, {"q1": Divergence(RETRIEVE, overlap)}
+                )
+
+
+WIDE = tuple(f"doc-{n:03}" for n in range(40))
+
+
+def wide_run(name="wide", ids=WIDE, request="run-a"):
+    """One query whose stages each return the same ids. The default 40 ids
+    take 401 bytes as JSON text, and their 40 scores take 201 bytes."""
+    scores = [0.25] * len(ids)
+    trace = tuple(
+        stage(stage_name, ids, scores, request=request) for stage_name in STAGES
+    )
+    return Run(
+        name=name,
+        system={"ranking": "r1"},
+        scoring={"labels": {"q1": [WIDE[0]]}, "evaluator": {"metric": "hit", "k": 1}},
+        outputs=(Output("q1", OK, tuple(ids), trace),),
+    )
+
+
+class CapTest(unittest.TestCase):
+    def setUp(self):
+        self.run_ = wide_run()
+        self.capped = cap(self.run_, 256)
+
+    def value(self, run, name=IDS, position=0):
+        return run.outputs[0].trace[position].attributes[name]
+
+    def test_a_value_over_the_limit_is_replaced_by_a_marker_with_its_size_and_digest(
+        self,
+    ):
+        marker = {
+            "truncated": True,
+            "size_bytes": 401,
+            "max_bytes": 256,
+            "sha256": digest(list(WIDE)),
+        }
+        for position in range(len(STAGES)):
+            self.assertEqual(self.value(self.capped, IDS, position), marker)
+
+    def test_a_value_within_the_limit_is_kept(self):
+        self.assertEqual(self.value(self.capped, SCORES), [0.25] * 40)
+        self.assertEqual(self.value(self.capped, ELAPSED_MS), 5)
+        self.assertEqual(self.value(self.capped, REQUEST_ID), "run-a")
+
+    def test_only_trace_values_are_capped(self):
+        self.assertEqual(self.capped.outputs[0].results, WIDE)
+        self.assertEqual(self.capped.system, self.run_.system)
+        self.assertEqual(self.capped.scoring, self.run_.scoring)
+
+    def test_a_value_exactly_at_the_limit_is_kept_and_one_byte_over_is_replaced(self):
+        self.assertEqual(self.value(cap(self.run_, 401)), list(WIDE))
+        self.assertEqual(self.value(cap(self.run_, 400))["size_bytes"], 401)
+        self.assertEqual(self.value(cap(self.run_, 201), SCORES), [0.25] * 40)
+        self.assertEqual(self.value(cap(self.run_, 200), SCORES)["size_bytes"], 201)
+
+    def test_size_is_the_length_of_the_json_text_that_the_digest_hashes(self):
+        # Each text has 30 characters. JSON escapes every one of them, so the
+        # value takes 184 bytes. The second text cannot be encoded as UTF-8.
+        for text in ("\u00e9" * 30, "\ud800" * 30):
+            with self.subTest(text=ascii(text)):
+                run = wide_run(ids=(text,))
+                self.assertEqual(self.value(cap(run, 184)), [text])
+                marker = self.value(cap(run, 183))
+                self.assertEqual(
+                    (marker["size_bytes"], marker["sha256"]), (184, digest([text]))
+                )
+
+    def test_a_value_no_larger_than_its_marker_is_kept_under_any_limit(self):
+        small = traced_run()
+        self.assertIs(cap(small, 0), small)
+        # One id of 122 characters takes 126 bytes as JSON text, and its
+        # marker takes 125. One character less, and the marker saves nothing.
+        larger = wide_run(ids=("x" * 122,))
+        marker = self.value(cap(larger, 0))
+        self.assertEqual(marker["size_bytes"], 126)
+        self.assertEqual(len(json.dumps(marker, separators=(",", ":"))), 125)
+        exact = wide_run(ids=("x" * 121,))
+        self.assertIs(cap(exact, 0), exact)
+
+    def test_a_run_with_nothing_to_replace_is_returned_as_it_is(self):
+        self.assertIs(cap(self.run_, 401), self.run_)
+        untraced = tiny_run()
+        self.assertIs(cap(untraced, 0), untraced)
+
+    def test_capping_returns_a_copy_and_leaves_the_run_unchanged(self):
+        self.assertIsNot(self.capped, self.run_)
+        self.assertEqual(self.value(self.run_), list(WIDE))
+        self.assertEqual(self.run_, wide_run())
+
+    def test_capping_keeps_the_outputs_digest_and_changes_the_rows_digest(self):
+        self.assertEqual(self.capped.manifest.outputs, self.run_.manifest.outputs)
+        self.assertNotEqual(self.capped.manifest.rows, self.run_.manifest.rows)
+        self.assertEqual(
+            normalize(self.capped.outputs[0]), normalize(self.run_.outputs[0])
+        )
+        self.assertTrue(compare(self.run_, self.capped, []).comparable)
+
+    def test_a_capped_run_is_saved_and_loaded_like_any_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capped.json"
+            save(self.capped, path)
+            self.assertEqual(load(path), self.capped)
+            bundle = json.loads(path.read_text())
+            bundle["outputs"][0]["trace"][0]["attributes"][IDS]["size_bytes"] = 402
+            with self.assertRaisesRegex(RecordError, "manifest: outputs$"):
+                parse(bundle)
+
+    def test_capping_again_leaves_a_marker_as_it_is(self):
+        self.assertIs(cap(self.capped, 256), self.capped)
+        again = cap(self.capped, 0)
+        self.assertEqual(self.value(again), self.value(self.capped))
+        self.assertEqual(self.value(again, SCORES)["max_bytes"], 0)
+
+    def test_a_capped_last_stage_must_still_return_the_results(self):
+        output = self.capped.outputs[0]
+        self.assertEqual(output.trace[2].attributes[IDS]["size_bytes"], 401)
+        with self.assertRaisesRegex(RecordError, "not the results"):
+            replace(output, results=WIDE[::-1])
+
+    def test_a_capped_stage_still_shows_whether_two_runs_differ(self):
+        same = wide_run("same", request="run-b")
+        other = wide_run("other", ids=WIDE[::-1], request="run-b")
+        for capped in (self.capped, cap(self.run_, 0)):
+            for candidate in (same, cap(same, 256)):
+                self.assertEqual(stage_diff(capped, candidate).identical, ("q1",))
+            for candidate in (other, cap(other, 256)):
+                diff = stage_diff(capped, candidate)
+                self.assertEqual(diff.diverged, {"q1": Divergence(RETRIEVE, None)})
+                self.assertFalse(compare(capped, candidate, []).comparable)
+
+    def test_a_marker_is_read_as_unknown_not_as_an_empty_list(self):
+        # Both runs return the same 40 ids, in opposite orders. Read as an
+        # empty list, a marker would turn 40 shared ids of 40 into 0 of 40.
+        other = wide_run("other", ids=WIDE[::-1], request="run-b")
+        full = stage_diff(self.run_, other).diverged["q1"]
+        self.assertEqual(full, Divergence(RETRIEVE, (40, 40)))
+        for baseline, candidate in ((self.run_, cap(other, 256)), (self.capped, other)):
+            divergence = stage_diff(baseline, candidate).diverged["q1"]
+            self.assertEqual(divergence.stage, RETRIEVE)
+            self.assertIsNone(divergence.id_overlap)
+
+    def test_a_malformed_marker_is_refused(self):
+        marker = self.value(self.capped)
+        for change in (
+            {"truncated": False},
+            {"truncated": 1},
+            {"size_bytes": 256},
+            {"size_bytes": "401"},
+            {"size_bytes": True},
+            {"size_bytes": True, "max_bytes": 0},
+            {"size_bytes": 5, "max_bytes": False},
+            {"max_bytes": -1},
+            {"max_bytes": 1.5},
+            {"sha256": "abc"},
+            {"sha256": marker["sha256"].upper()},
+            {"sha256": marker["sha256"] + "0"},
+            {"sha256": "g" * 64},
+            {"size_bytes": 1, "max_bytes": 0},
+            {"size_bytes": 125, "max_bytes": 0},
+            {"sha256": None},
+            {"extra": 1},
+        ):
+            with self.subTest(change=change), self.assertRaises(RecordError):
+                Stage(RETRIEVE, OK, {IDS: {**marker, **change}})
+        for name in marker:
+            with self.subTest(missing=name), self.assertRaises(RecordError):
+                Stage(
+                    RETRIEVE, OK, {IDS: {k: v for k, v in marker.items() if k != name}}
+                )
+
+    def test_the_limit_is_a_whole_number_of_bytes_zero_or_more(self):
+        for max_bytes in (-1, 1.5, "256", None, True):
+            with self.subTest(max_bytes=max_bytes):
+                with self.assertRaises(ValueError) as refused:
+                    cap(self.run_, max_bytes)
+                # The limit is wrong, not the run.
+                self.assertNotIsInstance(refused.exception, RecordError)
+        self.assertEqual(self.value(cap(self.run_, 0))["max_bytes"], 0)
+
+
 class ModuleBoundaryTest(unittest.TestCase):
     SOURCE = (ROOT / "examples" / "repro_eval.py").read_text()
+
+    def test_a_record_cannot_be_reassigned_after_it_passes_its_checks(self):
+        run = timed_out_at(traced_run(), 2, 1)
+        records = {
+            "Stage": (run.outputs[0].trace[0], "name", CUT),
+            "Output": (run.outputs[0], "results", ("d9",)),
+            "Run": (run, "outputs", ()),
+            "Manifest": (run.manifest, "outputs", digest("other")),
+            "Verdict": (compare(run, run, []), "comparable", False),
+            "Summary": (summarize(run), "hits", 3),
+            "StageDiff": (stage_diff(run, run), "diverged", {}),
+            "Divergence": (Divergence(RANK, None), "stage", CUT),
+            "Attribute": (ATTRIBUTES[SCORES], "compared", False),
+        }
+        for name, (record, field, value) in records.items():
+            with self.subTest(record=name), self.assertRaises(FrozenInstanceError):
+                setattr(record, field, value)
 
     def test_module_imports_only_the_standard_library(self):
         imported = set()
