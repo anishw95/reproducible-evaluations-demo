@@ -97,8 +97,8 @@ def fixture_run(name, ranking=RANKING_V1, corpus_revision=1, timeouts=(), delay_
     """Build one authored run.
 
     "timeouts" lists the queries whose rank stage times out. No clock runs.
-    The fixture adds "delay_ms" to every authored timing, because two
-    executions never take the same time.
+    The fixture adds "delay_ms" to every authored timing, so that each
+    execution records its own elapsed_ms.
     """
     corpus = [{"id": entry, "revision": corpus_revision} for entry in CATALOG]
     system = {

@@ -79,7 +79,7 @@ class Attribute:
     """One attribute that a stage may record.
 
     holds says what shape the value has and what it means. compared is False
-    only for a value that a rerun of the same system is not expected to
+    only for a value that you do not expect a rerun of the same system to
     repeat. In that case, holds says why. accepts checks the shape of a value.
     """
 

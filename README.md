@@ -125,7 +125,7 @@ The `outputs` line applies one rule on its own. Outputs may change only when a d
 Each output carries a stage trace, which records what the `retrieve`, `rank`, and `cut` stages returned for that query. The last lines of each block are the stage lines. They compare those traces with the baseline traces:
 
 - **coverage** names the stage where a query timed out. In `partial`, `q19` timed out at `rank`, so its trace has no `cut` stage.
-- **rows that differ** counts the output rows that differ from the baseline rows. A run stores one output row for each query. As stored, every row of a new execution differs, because each execution has a new `request_id` and a new `elapsed_ms` in every stage. As compared, the rows leave those two attributes out. The module calls that form normalized. The `rescore` run stores the baseline rows, so both counts are 0.
+- **rows that differ** counts the output rows that differ from the baseline rows. A run stores one output row for each query. As stored, every row of a new execution differs, because each execution has a new `request_id`, and a rerun measures `elapsed_ms` again. As compared, the rows leave those two attributes out. The module calls that form normalized. The `rescore` run stores the baseline rows, so both counts are 0.
 - **first divergence** counts, for each stage, the queries that first differ from the baseline at that stage. It also says how many queries have a trace in both runs.
 - **first at** lists those queries. The fraction after each query is its id overlap. The first number counts the ids that both runs have at that stage, and the second number counts the ids that either run has. With `5/5`, both runs have the same five ids at that stage. The stage then differs in something else, such as the order of the ids or their scores. In this report, `4/6` means that each run has five ids, and one of them is not in the other run. The report prints `unknown` when the stage failed in one run. It also prints `unknown` when one run has no list of ids at that stage, for example after `cap` replaced the list. An unknown overlap is not an overlap of 0. A stage that completed with an empty list has a known overlap, such as `0/5`.
 
@@ -146,12 +146,12 @@ In the last block, the demo edits one label in a copy of `baseline.json` and tri
 
 `repro_eval.py` applies four rules:
 
-1. **A run that exists is consistent.** `Run`, `Output`, and `Stage` refuse unknown evaluators, unknown statuses, and artifacts that are not plain JSON data. They also refuse labels that are not lists of ids, and outputs that do not cover each labeled query exactly once. An artifact can nest lists and objects at most 64 deep, and this limit is the same on every Python version. A failed query keeps its row, so nobody can drop it from the denominator without notice.
+1. **A run that exists is consistent.** `Run`, `Output`, and `Stage` refuse unknown evaluators, unknown statuses, and artifacts that are not plain JSON data. They also refuse labels that are not lists of ids, and outputs that do not cover each labeled query exactly once. An artifact can nest lists and dicts at most 64 deep, and this limit is the same on every Python version. A failed query keeps its row, so nobody can drop it from the denominator without notice.
 2. **Only declared artifacts can change.** `compare(baseline, candidate, declared)` compares the SHA-256 digest of every artifact. `compare` rejects a comparison with a change that you did not declare, even when the score is higher.
 3. **Outputs can change only when a declared system artifact changed.** Each artifact is either a system artifact, which produces outputs, or a scoring artifact, which scores them. A rescore changes only scoring artifacts and a rerun changes nothing, so both must keep the outputs identical. An output includes its trace, so a rerun must reproduce every stage as well as the final results.
-4. **A trace agrees with its output.** The stages follow the order of the trace contract from the first stage. Only the last stage may fail, and it fails exactly when the output has the status `timeout`. A completed query has every stage, and the ids of its last stage are its results.
+4. **A trace agrees with its output.** The stages follow the order of the trace contract from the first stage. Only the last stage may fail, and it fails exactly when the output has the status `TIMEOUT`. A completed query has every stage, and the ids of its last stage are its results.
 
-`load` recomputes every digest and refuses a bundle whose content no longer matches its manifest. The manifest has a digest of the name of the run, so `load` refuses a bundle whose run name was edited. The manifest also has a seal, which is a digest of all its other entries. Without the seal, someone could remove an artifact together with its entry, or move both to the other group, and every remaining digest would still match. With the seal, each of those edits needs a new SHA-256 digest. `load` also refuses a bundle with a field that the module does not write. It refuses a file in which one JSON object has the same name twice, because Python would keep the last value without a warning.
+`load` recomputes every digest and refuses a bundle whose content no longer matches its manifest. The manifest has a digest of the name of the run, so `load` refuses a bundle whose run name was edited. The manifest also has a seal, which is a digest of all its other entries. Without the seal, an edit can remove an artifact together with its entry, or move both to the other group. Every remaining digest then still matches. With the seal, each of those edits needs a new SHA-256 digest. `load` also refuses a bundle with a field that the module does not write. It refuses a file in which one JSON object has the same name twice, because Python would keep the last value without a warning.
 
 The manifest has two digests of the output rows:
 
@@ -260,7 +260,7 @@ To adapt the module:
 - Write one `Output` for each labeled query, including each query that failed. Use `TIMEOUT` with empty results for a query that did not finish.
 - Record the trace while the query executes. Write one `Stage` for each stage that ran, and end the trace at the stage that failed. Give that stage the status `TIMEOUT`. Do not rebuild a trace afterward from the results.
 - Pass `compare` the list of artifact names that the experiment is allowed to change. For a rerun, the list is empty.
-- Use `save` and `load` to keep each run as a JSON bundle.
+- Use `save(run, path)` and `load(path)` to keep each run as a JSON bundle.
 - Change `hit_at_k`, `summarize`, and the evaluator check in `Run` to score with a metric other than Hit@k.
 
 ### Adapt the contract to your pipeline
@@ -294,7 +294,7 @@ Keep `IDS` in the contract. The module reads it to check the results of a query 
 
 ## Cap large trace values
 
-A stage that returns thousands of ids makes a large trace. `cap(run, max_bytes)` returns a copy of a run. In the copy, a marker replaces each trace value that is larger than `max_bytes` and larger than the marker. The marker keeps the size of the value and its SHA-256 digest. In this example, two stages return 40 ids. The example makes a copy of the run with a cap of 256 bytes, and compares the copy with a run that returns the same ids in the opposite order:
+A stage that returns thousands of ids makes a large trace. `cap(run, max_bytes)` returns a copy of a run. In the copy, a marker replaces each trace value that is larger than `max_bytes` and larger than the marker. The marker keeps the size of the value and its SHA-256 digest. In this example, two stages return 40 ids. The example makes a copy of the run with a cap of 256 bytes. It compares the copy with a run that returns the same ids in the opposite order:
 
 ```python
 from repro_eval import CUT, IDS, OK, RANK, RETRIEVE
