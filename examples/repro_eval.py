@@ -745,16 +745,26 @@ def _same(read: Any, written: Any) -> bool:
     A defaultdict equals the dict that JSON reads back, and a subclass of str
     equals the plain string. JSON reads neither value back unchanged. JSON
     keeps the length of a list, so the function does not compare lengths.
+
+    The loop does not recurse. A value that nests deep therefore gets the
+    same answer on every Python version.
     """
-    if type(read) is not type(written):
-        return False
-    if type(read) is dict:
-        return read.keys() == written.keys() and all(
-            type(key) is str and _same(read[key], written[key]) for key in written
-        )
-    if type(read) is list:
-        return all(map(_same, read, written))
-    return read == written
+    pairs = [(read, written)]
+    while pairs:
+        read, written = pairs.pop()
+        if type(read) is not type(written):
+            return False
+        if type(read) is dict:
+            if read.keys() != written.keys():
+                return False
+            if any(type(key) is not str for key in written):
+                return False
+            pairs.extend((read[key], written[key]) for key in written)
+        elif type(read) is list:
+            pairs.extend(zip(read, written))
+        elif read != written:
+            return False
+    return True
 
 
 def _names(names: Iterable[Any]) -> str:

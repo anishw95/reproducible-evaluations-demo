@@ -1294,6 +1294,20 @@ class TraceContractTest(unittest.TestCase):
                 ):
                     Stage(RANK, OK, {name: value})
 
+    def test_a_deep_value_that_json_reads_back_unchanged_has_the_wrong_shape(self):
+        # JSON writes a list that nests 600 deep and reads it back unchanged.
+        # The value is plain JSON data on every Python version, and no
+        # attribute holds such a list.
+        deep = ["d1"]
+        for _ in range(600):
+            deep = [deep]
+        text = json.dumps(deep)
+        self.assertEqual(json.dumps(json.loads(text)), text)
+        with self.assertRaisesRegex(
+            RecordError, "^rank: the value of ids does not fit the trace contract"
+        ):
+            Stage(RANK, OK, {IDS: deep})
+
     def test_a_value_that_json_cannot_write_is_refused_as_not_plain_json(self):
         # JSON cannot write each value, or reads it back as another value or
         # another type. Some values have the shape that their attribute holds,
