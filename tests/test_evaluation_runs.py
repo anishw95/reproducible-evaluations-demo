@@ -1008,8 +1008,9 @@ class ScriptRunTest(unittest.TestCase):
             re.DOTALL,
         )
         examples = [(code, shown) for code, output, shown in blocks if output]
-        self.assertEqual(len(examples), 1)
-        self.assertEqual(len(blocks), len(examples))
+        self.assertEqual(len(examples), 2)
+        # The third python block is the contract edit, which has its own test.
+        self.assertEqual(len(blocks), len(examples) + 1)
         for code, shown in examples:
             with self.subTest(example=shown.splitlines()[0]):
                 result = subprocess.run(
@@ -1020,6 +1021,81 @@ class ScriptRunTest(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual((result.stdout, result.stderr), (shown, ""))
+
+    def test_readme_contract_edit_makes_the_module_work_on_another_pipeline(self):
+        edits = re.findall(
+            r"the contract can read:\n\n```python\n(.*?)```",
+            README.read_text(),
+            re.DOTALL,
+        )
+        self.assertEqual(len(edits), 1)
+        program = f"""\
+import repro_eval
+
+exec({edits[0]!r}, vars(repro_eval))
+
+from repro_eval import OK, TIMEOUT, Output, RecordError, Run, Stage
+from repro_eval import compare, stage_diff
+
+
+def run(name, prompt, cited):
+    trace = (
+        Stage("parse", OK, {{"text": "how does a digest work", "elapsed_ms": 2}}),
+        Stage("retrieve", OK, {{"ids": ["p1", "p2", "p3"]}}),
+        Stage("answer", OK, {{"ids": cited, "text": "It hashes the content."}}),
+    )
+    return Run(
+        name=name,
+        system={{"prompt": prompt}},
+        scoring={{"labels": {{"q1": ["p2"]}}, "evaluator": {{"metric": "hit", "k": 1}}}},
+        outputs=(Output("q1", OK, tuple(cited), trace),),
+    )
+
+
+before, after = run("before", "v1", ["p1"]), run("after", "v2", ["p2", "p1"])
+print(compare(before, after, ["prompt"]).comparable)
+print(stage_diff(before, after).diverged)
+failed = Output("q1", TIMEOUT, (), (Stage("parse", TIMEOUT, {{"elapsed_ms": 500}}),))
+print(failed.trace[-1].name)
+for wrong in (
+    lambda: Stage("rank", OK, {{}}),
+    lambda: Stage("answer", OK, {{"scores": [0.5]}}),
+    lambda: Output("q1", OK, ("p1",), (Stage("retrieve", OK, {{"ids": ["p1"]}}),)),
+):
+    try:
+        wrong()
+    except RecordError as error:
+        print(error)
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", program],
+            capture_output=True,
+            text=True,
+            cwd=EXAMPLES,
+            check=False,
+        )
+        expected = (
+            "True\n"
+            "{'q1': Divergence(stage='answer', id_overlap=(1, 2))}\n"
+            "parse\n"
+            "stage 'rank' is not in the trace contract."
+            " STAGES has: parse, retrieve, answer\n"
+            "answer: attribute is not in the trace contract: scores."
+            " ATTRIBUTES has: ids, text, elapsed_ms\n"
+            "q1: a trace must follow the stage order parse, retrieve, answer\n"
+        )
+        self.assertEqual((result.stdout, result.stderr), (expected, ""))
+
+    def test_readme_contract_table_matches_the_code(self):
+        text = README.read_text()
+        rows = "".join(
+            f"| `{name}` | {entry.holds} | {'Yes' if entry.compared else 'No'} |\n"
+            for name, entry in ATTRIBUTES.items()
+        )
+        table = "| Attribute | Holds | Compared |\n| :---- | :---- | :---- |\n" + rows
+        self.assertIn(table + "\n", text)
+        stages = ", ".join(f"`{name}`" for name in STAGES)
+        self.assertIn(f"\nA trace has three stages, in this order: {stages}.\n", text)
 
     def test_readme_layout_lists_every_source_file(self):
         layout = re.findall(
