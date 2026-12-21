@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="818" viewBox="0 0 760 818" role="img">
+<title>The search pipeline of the library, and what the trace records at each of its stage boundaries</title>
+<rect width="760" height="818" fill="#ffffff"/>
+<text x="18" y="32" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="bold" fill="#52606d"><tspan x="18" dy="0">Stage</tspan></text>
+<text x="156" y="32" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="bold" fill="#52606d"><tspan x="156" dy="0">Boundary, and the step that ends there</tspan></text>
+<text x="458" y="32" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="bold" fill="#52606d"><tspan x="458" dy="0">The trace records</tspan></text>
+<rect x="16" y="46" width="128" height="84" rx="6" fill="#dbeafe" stroke="#9aa5b1"/>
+<text x="28" y="70" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1f2933"><tspan x="28" dy="0">Retrieval</tspan></text>
+<rect x="16" y="144" width="128" height="232" rx="6" fill="#dbeafe" stroke="#9aa5b1"/>
+<text x="28" y="168" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1f2933"><tspan x="28" dy="0">First-phase</tspan><tspan x="28" dy="16">ranking</tspan></text>
+<rect x="16" y="390" width="128" height="84" rx="6" fill="#dbeafe" stroke="#9aa5b1"/>
+<text x="28" y="414" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1f2933"><tspan x="28" dy="0">Second-phase</tspan><tspan x="28" dy="16">ranking</tspan></text>
+<rect x="16" y="488" width="128" height="150" rx="6" fill="#dbeafe" stroke="#9aa5b1"/>
+<text x="28" y="512" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1f2933"><tspan x="28" dy="0">Business rules</tspan></text>
+<rect x="154" y="46" width="292" height="84" rx="6" fill="#ffffff" stroke="#9aa5b1"/>
+<text x="166" y="70" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1f2933"><tspan x="166" dy="0">1. shard collection</tspan></text>
+<text x="166" y="86" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1f2933"><tspan x="166" dy="0">Each of the 4 shards collects the records</tspan><tspan x="166" dy="16">that share a word with the query. Stopwords</tspan><tspan x="166" dy="16">and single letters do not count.</tspan></text>
+<rect x="456" y="46" width="288" height="84" rx="6" fill="#f5f7fa" stroke="#9aa5b1"/>
+<text x="468" y="70" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#52606d"><tspan x="468" dy="0">- each record, with its first-phase rank</tspan><tspan x="468" dy="16">  and score on the shard</tspan><tspan x="468" dy="16">- shards asked and shards answered</tspan></text>
+<rect x="154" y="144" width="292" height="68" rx="6" fill="#ffffff" stroke="#9aa5b1"/>
+<text x="166" y="168" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1f2933"><tspan x="166" dy="0">2. fan-out</tspan></text>
+<text x="166" y="184" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1f2933"><tspan x="166" dy="0">Each shard returns its top 8 by first-phase</tspan><tspan x="166" dy="16">score.</tspan></text>
+<rect x="456" y="144" width="288" height="68" rx="6" fill="#f5f7fa" stroke="#9aa5b1"/>
+<text x="468" y="168" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#52606d"><tspan x="468" dy="0">- dropped: shard cutoff, with the rank</tspan></text>
+<path d="M300.0 132 v9 m-4 -4 l4 4 l4 -4" fill="none" stroke="#1f2933" stroke-width="1.5"/>
+<rect x="154" y="226" width="292" height="84" rx="6" fill="#ffffff" stroke="#9aa5b1"/>
+<text x="166" y="250" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1f2933"><tspan x="166" dy="0">3. first-phase merge</tspan></text>
+<text x="166" y="266" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1f2933"><tspan x="166" dy="0">The search merges the 4 lists in score</tspan><tspan x="166" dy="16">order.</tspan></text>
+<rect x="456" y="226" width="288" height="84" rx="6" fill="#f5f7fa" stroke="#9aa5b1"/>
+<text x="468" y="250" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#52606d"><tspan x="468" dy="0">- the rank in the merged list, and the</tspan><tspan x="468" dy="16">  parts of the score</tspan><tspan x="468" dy="16">- dropped: duplicate, with the shard of the</tspan><tspan x="468" dy="16">  copy that stays</tspan></text>
+<path d="M300.0 214 v9 m-4 -4 l4 4 l4 -4" fill="none" stroke="#1f2933" stroke-width="1.5"/>
+<rect x="154" y="324" width="292" height="52" rx="6" fill="#ffffff" stroke="#9aa5b1"/>
+<text x="166" y="348" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1f2933"><tspan x="166" dy="0">4. first-phase reorder</tspan></text>
+<text x="166" y="364" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1f2933"><tspan x="166" dy="0">The search keeps the top 12.</tspan></text>
+<rect x="456" y="324" width="288" height="52" rx="6" fill="#f5f7fa" stroke="#9aa5b1"/>
+<text x="468" y="348" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#52606d"><tspan x="468" dy="0">- dropped: first-phase cutoff, with the</tspan><tspan x="468" dy="16">  rank</tspan></text>
+<path d="M300.0 312 v9 m-4 -4 l4 4 l4 -4" fill="none" stroke="#1f2933" stroke-width="1.5"/>
+<rect x="154" y="390" width="292" height="84" rx="6" fill="#ffffff" stroke="#9aa5b1"/>
+<text x="166" y="414" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1f2933"><tspan x="166" dy="0">5. second-phase sort</tspan></text>
+<text x="166" y="430" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1f2933"><tspan x="166" dy="0">ranker-v3 scores those 12 and keeps 10.</tspan></text>
+<rect x="456" y="390" width="288" height="84" rx="6" fill="#f5f7fa" stroke="#9aa5b1"/>
+<text x="468" y="414" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#52606d"><tspan x="468" dy="0">- the model, and fallback to default</tspan><tspan x="468" dy="16">  scores: yes or no</tspan><tspan x="468" dy="16">- dropped: second-phase cutoff, with the</tspan><tspan x="468" dy="16">  rank</tspan></text>
+<path d="M300.0 378 v9 m-4 -4 l4 4 l4 -4" fill="none" stroke="#1f2933" stroke-width="1.5"/>
+<rect x="154" y="488" width="292" height="84" rx="6" fill="#ffffff" stroke="#9aa5b1"/>
+<text x="166" y="512" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1f2933"><tspan x="166" dy="0">6. second-phase reorder</tspan></text>
+<text x="166" y="528" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1f2933"><tspan x="166" dy="0">The rules add boosts, and the list is</tspan><tspan x="166" dy="16">sorted again: available_now +0.05 and</tspan><tspan x="166" dy="16">new_arrival +0.03.</tspan></text>
+<rect x="456" y="488" width="288" height="84" rx="6" fill="#f5f7fa" stroke="#9aa5b1"/>
+<text x="468" y="512" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#52606d"><tspan x="468" dy="0">- each rule that fired on a record, and its</tspan><tspan x="468" dy="16">  boost</tspan><tspan x="468" dy="16">- the boosted record that moved above</tspan><tspan x="468" dy="16">  another</tspan></text>
+<path d="M300.0 476 v9 m-4 -4 l4 4 l4 -4" fill="none" stroke="#1f2933" stroke-width="1.5"/>
+<rect x="154" y="586" width="292" height="52" rx="6" fill="#ffffff" stroke="#9aa5b1"/>
+<text x="166" y="610" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1f2933"><tspan x="166" dy="0">7. final page</tspan></text>
+<text x="166" y="626" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1f2933"><tspan x="166" dy="0">The reader sees the top 10.</tspan></text>
+<rect x="456" y="586" width="288" height="52" rx="6" fill="#f5f7fa" stroke="#9aa5b1"/>
+<text x="468" y="610" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#52606d"><tspan x="468" dy="0">- the ids on the page, in order</tspan></text>
+<path d="M300.0 574 v9 m-4 -4 l4 4 l4 -4" fill="none" stroke="#1f2933" stroke-width="1.5"/>
+<rect x="16" y="652" width="728" height="68" rx="6" fill="#f5f7fa" stroke="#9aa5b1"/>
+<text x="28" y="676" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1f2933"><tspan x="28" dy="0">The trace, at every boundary</tspan></text>
+<text x="28" y="692" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1f2933"><tspan x="28" dy="0">The count of records that are alive, the count per shard, and the count per drop reason. A list over the size</tspan><tspan x="28" dy="16">cap is replaced by a marker that says "not captured".</tspan></text>
+<rect x="16" y="734" width="728" height="68" rx="6" fill="#f5f7fa" stroke="#9aa5b1"/>
+<text x="28" y="758" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1f2933"><tspan x="28" dy="0">The health record, for every request</tspan></text>
+<text x="28" y="774" font-family="DejaVu Sans, Verdana, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1f2933"><tspan x="28" dy="0">The time of each stage as a tree, the shards that answered, whether the ranker fell back to default scores, and</tspan><tspan x="28" dy="16">whether the request timed out.</tspan></text>
+</svg>
