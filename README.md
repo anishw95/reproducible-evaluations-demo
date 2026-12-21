@@ -2,6 +2,8 @@
 
 Companion code for the DZone tutorial "Designing reproducible evaluations for search and AI systems" by Anish Walawalkar.
 
+The folder [`book_library/`](book_library/README.md) holds the demo for the current version of the article. It has a small search system for a book library, the evaluation of one ranking change, and a stage trace that finds where the change loses a result. The folder has its own README and its own tests. The rest of this file describes the earlier demo in `examples/`.
+
 Four evaluation runs each report a higher completed-query mean than a baseline. Only one of them shows that search got better. This repository has the code that tells the four apart and that shows, stage by stage, where each run differs from the baseline:
 
 - `examples/repro_eval.py` is a module that you can copy into your own project. The module records what went into a run, and it checks a comparison against the change that you declared. `summarize` reports two hit rates with different denominators, and `stage_diff` finds the first stage where each query differs between two runs.
@@ -397,6 +399,8 @@ results/evaluation/            Written by the demo when you run it. Not tracked.
 ```
 
 The tag `v1.0.0` holds the earlier single-file version of this demo. Commit `db52c2d` holds the version without stage traces.
+
+The layout above lists the earlier demo. The folder `book_library/` has its own file list in `book_library/README.md`, and its tests run with `python3 -m unittest discover -s book_library/tests`.
 
 ## License
 
